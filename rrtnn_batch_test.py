@@ -1,6 +1,6 @@
 """
 RRT Batch Testing Program with Neural Network Collision Detection
-Based on rrtnn.py (Edition 5 U-Net)
+Based on rrtnn.py (Edition 7 U-Net)
 
 Features:
 1. Neural Network (U-Net) predicts swept area in ONE forward pass
@@ -10,7 +10,7 @@ Features:
 5. Statistics: success rate, planning time, path length, NN predictions
 6. Optional visualization (plot=True/False)
 
-Model: best_model_ed5.pth (SimpleUNet, Val IoU: 0.97)
+Model: best_model_ed7.pth (SimpleUNetEd7, Val IoU: 0.97)
 """
 
 import numpy as np
@@ -348,11 +348,11 @@ class ConcavePolygonDecomposer:
 
 
 # ============================================================================
-# Neural Network Model and Collision Detector (Edition 5)
+# Neural Network Model and Collision Detector (Edition 7)
 # ============================================================================
 
 class DynamicScalingHelper:
-    """Edition 5: Dynamic Scaling Helper for collision detection"""
+    """Edition 7: Dynamic Scaling Helper for collision detection"""
 
     def __init__(self, image_size: int = 128, target_object_ratio: float = 0.6):
         self.image_size = image_size
@@ -421,22 +421,17 @@ class DynamicScalingHelper:
         return mask
 
 
-class SimpleUNet(nn.Module):
-    """Edition 5: U-Net for Swept Area Prediction"""
+class SimpleUNetEd7(nn.Module):
+    """Edition 7: U-Net with Early Motion Fusion for Swept Area Prediction"""
 
     def __init__(self, in_channels=2):
         super().__init__()
 
-        self.enc1 = self._make_encoder_block(in_channels, 32)
+        # Early Motion Fusion: first encoder takes in_channels + 3 (motion channels)
+        self.enc1 = self._make_encoder_block(in_channels + 3, 32)
         self.enc2 = self._make_encoder_block(32, 64)
         self.enc3 = self._make_encoder_block(64, 128)
         self.enc4 = self._make_encoder_block(128, 256)
-
-        self.motion_fc = nn.Sequential(
-            nn.Linear(3, 64), nn.ReLU(),
-            nn.Linear(64, 128), nn.ReLU(),
-            nn.Linear(128, 256)
-        )
 
         self.bottleneck = nn.Sequential(
             nn.Conv2d(256, 512, 3, padding=1), nn.BatchNorm2d(512), nn.ReLU(),
@@ -465,6 +460,11 @@ class SimpleUNet(nn.Module):
         )
 
     def forward(self, x, motion):
+        # Early Motion Fusion: broadcast motion to spatial dims and concat with input
+        b, _, h, w = x.shape
+        motion_map = motion.view(b, 3, 1, 1).expand(b, 3, h, w)
+        x = torch.cat([x, motion_map], dim=1)  # [B, in_channels+3, H, W]
+
         e1 = self.enc1(x)
         p1 = self.pool(e1)
         e2 = self.enc2(p1)
@@ -474,13 +474,9 @@ class SimpleUNet(nn.Module):
         e4 = self.enc4(p3)
         p4 = self.pool(e4)
 
-        motion_emb = self.motion_fc(motion)
-        motion_emb = motion_emb.view(-1, 256, 1, 1).expand(-1, -1, 8, 8)
+        b_out = self.bottleneck(p4)
 
-        bottleneck_in = p4 + motion_emb
-        b = self.bottleneck(bottleneck_in)
-
-        u4 = self.upsample(b)
+        u4 = self.upsample(b_out)
         d4 = self.dec4(torch.cat([u4, e4], dim=1))
         u3 = self.upsample(d4)
         d3 = self.dec3(torch.cat([u3, e3], dim=1))
@@ -493,7 +489,7 @@ class SimpleUNet(nn.Module):
 
 
 class CollisionDetectorNN:
-    """Neural Network Collision Detector - Edition 5 U-Net (Optimized)"""
+    """Neural Network Collision Detector - Edition 7 U-Net (Optimized)"""
 
     def __init__(self, model_path: str, device: str = 'cuda', image_size: int = 128, use_fp16: bool = True):
         self.device = torch.device(device if torch.cuda.is_available() else 'cpu')
@@ -503,7 +499,7 @@ class CollisionDetectorNN:
 
         # Load model
         print(f"Loading NN model: {model_path}")
-        self.model = SimpleUNet(in_channels=2).to(self.device)
+        self.model = SimpleUNetEd7(in_channels=2).to(self.device)
 
         checkpoint = torch.load(model_path, map_location=self.device, weights_only=False)
         self.model.load_state_dict(checkpoint['model_state_dict'])
@@ -1116,7 +1112,7 @@ class Visualizer:
 # ============================================================================
 
 def run_batch_test(map_path: str,
-                   model_path: str = "best_model_ed5.pth",
+                   model_path: str = "best_model_ed7.pth",
                    num_tests: int = 1000,
                    start_config: Config = None,
                    goal_config: Config = None,
@@ -1125,13 +1121,14 @@ def run_batch_test(map_path: str,
                    planning_safety_margin: float = 6.0,
                    workspace_width: int = 800,
                    workspace_height: int = 600,
-                   plot: bool = True):
+                   plot: bool = True,
+                   seed: int = 42):
     """
     Run batch tests for RRT planning with Neural Network collision detection
 
     Args:
         map_path: Path to PNG map file
-        model_path: Path to NN model file (best_model_ed5.pth)
+        model_path: Path to NN model file (best_model_ed7.pth)
         num_tests: Number of test iterations
         start_config: Start configuration (default: (100, 100, 0))
         goal_config: Goal configuration (default: (700, 500, pi/2))
@@ -1173,14 +1170,15 @@ def run_batch_test(map_path: str,
     print(f"Max iterations per test: {max_iterations}")
     print(f"Planning safety margin: {planning_safety_margin}px")
     print(f"Visualization: {'Enabled' if plot else 'Disabled'}")
+    print(f"Seed: {seed}")
     print("=" * 80)
 
     # Find model path
     if not os.path.exists(model_path):
         alt_paths = [
-            "best_model_ed5.pth",
-            "/home/morris/neural_swept_area_of_2d_rigid/best_model_ed5.pth",
-            "models_ed5/best_model_ed5.pth"
+            "best_model_ed7.pth",
+            "/home/morris/neural_swept_area_of_2d_rigid/best_model_ed7.pth",
+            "models_ed7/best_model_ed7.pth"
         ]
         for p in alt_paths:
             if os.path.exists(p):
@@ -1241,6 +1239,9 @@ def run_batch_test(map_path: str,
     print("=" * 80)
 
     for test_num in range(1, num_tests + 1):
+        random.seed(seed + test_num)
+        np.random.seed(seed + test_num)
+
         print(f"\nTest {test_num}/{num_tests}...", end=" ")
 
         # Reset collision detector counters
@@ -1370,7 +1371,7 @@ def run_batch_test(map_path: str,
             'planning_safety_margin': planning_safety_margin,
             'workspace_width': workspace_width,
             'workspace_height': workspace_height,
-            'collision_detection': 'Neural Network (Edition 5 U-Net)'
+            'collision_detection': 'Neural Network (Edition 7 U-Net)'
         },
         'summary': {
             'success_rate': success_rate,
@@ -1400,9 +1401,9 @@ if __name__ == "__main__":
     import sys
 
     # Default parameters
-    map_path = "map.png"
-    model_path = "best_model_ed5.pth"
-    num_tests = 10
+    map_path = "mapd.png"
+    model_path = "best_model_ed7.pth"
+    num_tests = 1000
     plot = True
 
     # Parse command line arguments
@@ -1420,11 +1421,11 @@ Usage: python rrtnn_batch_test.py [map_path] [num_tests] [plot] [model_path]
   map_path:   PNG map file path (default: mapd.png)
   num_tests:  Number of test iterations (default: 100)
   plot:       Enable visualization - true/false (default: true)
-  model_path: NN model path (default: best_model_ed5.pth)
+  model_path: NN model path (default: best_model_ed7.pth)
 
 Example:
   python rrtnn_batch_test.py mapd.png 100 false
-  python rrtnn_batch_test.py mapd.png 10 true best_model_ed5.pth
+  python rrtnn_batch_test.py mapd.png 10 true best_model_ed7.pth
 """)
 
     # Check PyTorch
@@ -1436,6 +1437,8 @@ Example:
     except:
         print("PyTorch check failed")
 
+    seed = 42
+
     # Run batch test
     run_batch_test(
         map_path=map_path,
@@ -1446,5 +1449,6 @@ Example:
         robot_shape='triangle',
         max_iterations=5000,
         planning_safety_margin=6.0,
-        plot=plot
+        plot=plot,
+        seed=seed
     )

@@ -881,7 +881,8 @@ def run_batch_test(map_path: str,
                    planning_safety_margin: float = 6.0,
                    workspace_width: int = 800,
                    workspace_height: int = 600,
-                   plot: bool = True):
+                   plot: bool = True,
+                   seed: int = 42):
     """
     Run batch tests for RRT planning
 
@@ -927,6 +928,7 @@ def run_batch_test(map_path: str,
     print(f"Max iterations per test: {max_iterations}")
     print(f"Planning safety margin: {planning_safety_margin}px")
     print(f"Visualization: {'Enabled' if plot else 'Disabled'}")
+    print(f"Seed: {seed}")
     print("=" * 80)
 
     # Load map
@@ -973,6 +975,9 @@ def run_batch_test(map_path: str,
     print("=" * 80)
 
     for test_num in range(1, num_tests + 1):
+        random.seed(seed + test_num)
+        np.random.seed(seed + test_num)
+
         print(f"\nTest {test_num}/{num_tests}...", end=" ")
 
         # Create planner
@@ -1133,6 +1138,8 @@ Example:
   python rrt_batch_test.py map.png 10 true    # With visualization
 """)
 
+    seed = 42
+
     # Run batch test
     run_batch_test(
         map_path=map_path,
@@ -1142,5 +1149,6 @@ Example:
         robot_shape='triangle',
         max_iterations=5000,
         planning_safety_margin=6.0,
-        plot=plot
+        plot=plot,
+        seed=seed
     )

@@ -1,294 +1,487 @@
 """
-Ablation 2 - Test: Scale & Motion Generalization
-==================================================
-載入 ablation2_train.py 訓練好的兩個模型，進行泛化測試。
+Ablation 2 - Non-interactive Test
+===================================
+給定形狀、起始姿態、終點姿態，輸出 Proposed vs NoScale 的比較圖。
+邏輯與 ablation2_d.py 完全一致。
 
 前置：
-    python ablation2_GD_no_scale.py   (生成資料集)
-    python ablation2_train.py          (訓練模型)
-
-輸出：
-  - Table 5: 物體尺度泛化
-  - Table 6: 運動幅度泛化
-  - ablation2_test_results.json
+    python ablation2_train.py
 
 Usage:
-    python ablation2_test.py
+    python t2.py
+    python t2.py --out result.png
 """
 
-import torch
-import torch.nn as nn
 import numpy as np
+import math
 import os
 import sys
+import argparse
 import cv2
-import json
 from dataclasses import dataclass
-from typing import List, Tuple
-from datetime import datetime
+
+import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'edition7'))
 from train_swept_area_net_ed7 import SimpleUNetEd7
 
-# ==================== Config ====================
+# ==================== Constants ====================
 
-SEED = 42
-IMAGE_SIZE = 128
-TARGET_OBJECT_RATIO = 0.6
 FIXED_WS_MIN = -500.0
 FIXED_WS_MAX = 1500.0
 FIXED_WS_RANGE = FIXED_WS_MAX - FIXED_WS_MIN
-N_TEST = 200  # samples per condition
+IMAGE_SIZE = 128
+TARGET_OBJECT_RATIO = 0.6
 
 
-# ==================== Geometry ====================
+# ==================== Core ====================
 
 @dataclass
 class Config:
-    x: float; y: float; theta: float
+    x: float
+    y: float
+    theta: float
 
 
 class Polygon:
-    def __init__(self, x, y, theta, vertices):
-        self.x = x; self.y = y; self.theta = theta; self.vertices = vertices
-    def get_global_vertices(self):
-        c, s = np.cos(self.theta), np.sin(self.theta)
-        return [(self.x + vx*c - vy*s, self.y + vx*s + vy*c) for vx, vy in self.vertices]
+    def __init__(self, vertices):
+        self.x = 0.0; self.y = 0.0; self.theta = 0.0
+        self.vertices = vertices
+
     def set_config(self, cfg):
         self.x = cfg.x; self.y = cfg.y; self.theta = cfg.theta
 
-
-class ShapeLibrary:
-    @staticmethod
-    def get_L_shape(s=1.0):
-        b = [(-53.17,81.17),(-70.17,-47.83),(94.83,-63.83),(90.83,-30.83),(-29.17,-12.83),(-33.17,-74.17)]
-        return [(x*s,y*s) for x,y in b]
-    @staticmethod
-    def get_T_shape(s=1.0):
-        b = [(-60,40),(-60,20),(-20,20),(-20,-60),(20,-60),(20,20),(60,20),(60,40)]
-        return [(x*s,y*s) for x,y in b]
-    @staticmethod
-    def get_U_shape(s=1.0):
-        b = [(-50,60),(-50,-60),(-30,-60),(-30,40),(30,40),(30,-60),(50,-60),(50,60)]
-        return [(x*s,y*s) for x,y in b]
-    @staticmethod
-    def get_rectangle(s=1.0, aspect=2.0):
-        w = 50*s; h = w/aspect
-        return [(-w,-h),(-w,h),(w,h),(w,-h)]
-    @staticmethod
-    def get_triangle(s=1.0):
-        b = [(0,60),(-52,-30),(52,-30)]
-        return [(x*s,y*s) for x,y in b]
+    def get_global_vertices(self):
+        c, s = math.cos(self.theta), math.sin(self.theta)
+        return [(self.x + vx*c - vy*s, self.y + vx*s + vy*c)
+                for vx, vy in self.vertices]
 
 
-def fill_poly(mask, pv):
-    if len(pv) < 3: return mask
-    cv2.fillPoly(mask, [np.array(pv, dtype=np.int32)], 1)
+# ==================== Mask Helpers (same as d.py) ====================
+
+def polygon_to_mask_dynamic(vertices, cx, cy, sf):
+    mask = np.zeros((IMAGE_SIZE, IMAGE_SIZE), dtype=np.uint8)
+    pv = []
+    for x, y in vertices:
+        px = np.clip(int(IMAGE_SIZE / 2 + (x - cx) * sf), 0, IMAGE_SIZE - 1)
+        py = np.clip(int(IMAGE_SIZE / 2 - (y - cy) * sf), 0, IMAGE_SIZE - 1)
+        pv.append((px, py))
+    if len(pv) >= 3:
+        cv2.fillPoly(mask, [np.array(pv, dtype=np.int32)], 1)
     return mask
 
 
-# ==================== Sample generation ====================
+def polygon_to_mask_fixed(vertices):
+    mask = np.zeros((IMAGE_SIZE, IMAGE_SIZE), dtype=np.uint8)
+    pv = []
+    for x, y in vertices:
+        px = np.clip(int((x - FIXED_WS_MIN) / FIXED_WS_RANGE * (IMAGE_SIZE - 1)), 0, IMAGE_SIZE - 1)
+        py = np.clip(int((IMAGE_SIZE - 1) - (y - FIXED_WS_MIN) / FIXED_WS_RANGE * (IMAGE_SIZE - 1)), 0, IMAGE_SIZE - 1)
+        pv.append((px, py))
+    if len(pv) >= 3:
+        cv2.fillPoly(mask, [np.array(pv, dtype=np.int32)], 1)
+    return mask
 
-def make_sample_dynamic(poly, start_cfg, end_cfg, dist):
+
+# ==================== GT Generation ====================
+
+def generate_gt_dynamic(poly, start_cfg, end_cfg, steps=150):
     poly.set_config(start_cfg); sv = poly.get_global_vertices()
     poly.set_config(end_cfg);   ev = poly.get_global_vertices()
+
     all_v = sv + ev
     xs = [v[0] for v in all_v]; ys = [v[1] for v in all_v]
-    cx = (min(xs)+max(xs))/2; cy = (min(ys)+max(ys))/2
-    ws = max(max(xs)-min(xs), max(ys)-min(ys))
+    cx = (min(xs) + max(xs)) / 2; cy = (min(ys) + max(ys)) / 2
+    ws = max(max(xs) - min(xs), max(ys) - min(ys))
     sf = (IMAGE_SIZE * TARGET_OBJECT_RATIO) / (ws + 1e-6)
 
-    def to_mask(vertices):
-        m = np.zeros((IMAGE_SIZE, IMAGE_SIZE), dtype=np.uint8)
-        pv = [(np.clip(int(IMAGE_SIZE/2+(x-cx)*sf),0,IMAGE_SIZE-1),
-               np.clip(int(IMAGE_SIZE/2-(y-cy)*sf),0,IMAGE_SIZE-1)) for x,y in vertices]
-        return fill_poly(m, pv)
+    start_mask = polygon_to_mask_dynamic(sv, cx, cy, sf)
+    end_mask   = polygon_to_mask_dynamic(ev, cx, cy, sf)
 
-    sm = to_mask(sv); em = to_mask(ev)
-    steps = max(50, min(200, int(dist/5)))
     swept = np.zeros((IMAGE_SIZE, IMAGE_SIZE), dtype=np.uint8)
-    for s in range(steps+1):
-        t = s/steps
-        c = Config(start_cfg.x+t*(end_cfg.x-start_cfg.x),
-                   start_cfg.y+t*(end_cfg.y-start_cfg.y),
-                   start_cfg.theta+t*(end_cfg.theta-start_cfg.theta))
+    for i in range(steps + 1):
+        t = i / steps
+        c = Config(start_cfg.x + t*(end_cfg.x - start_cfg.x),
+                   start_cfg.y + t*(end_cfg.y - start_cfg.y),
+                   start_cfg.theta + t*(end_cfg.theta - start_cfg.theta))
         poly.set_config(c)
-        swept = np.maximum(swept, to_mask(poly.get_global_vertices()))
+        swept = np.maximum(swept, polygon_to_mask_dynamic(
+            poly.get_global_vertices(), cx, cy, sf))
 
-    dx = end_cfg.x-start_cfg.x; dy = end_cfg.y-start_cfg.y
-    dth = np.arctan2(np.sin(end_cfg.theta-start_cfg.theta), np.cos(end_cfg.theta-start_cfg.theta))
-    dp = np.array([dx/(ws+1e-6), dy/(ws+1e-6), dth/np.pi], dtype=np.float32)
-    return {'input': np.stack([sm.astype(np.float32), em.astype(np.float32)]),
-            'motion': dp, 'target': swept.astype(np.float32)}
+    return {'start': start_mask, 'end': end_mask, 'swept': swept,
+            'cx': cx, 'cy': cy, 'sf': sf, 'ws': ws}
 
 
-def make_sample_fixed(poly, start_cfg, end_cfg, dist):
-    def to_mask(vertices):
-        m = np.zeros((IMAGE_SIZE, IMAGE_SIZE), dtype=np.uint8)
-        pv = [(np.clip(int((x-FIXED_WS_MIN)/FIXED_WS_RANGE*(IMAGE_SIZE-1)),0,IMAGE_SIZE-1),
-               np.clip(int((IMAGE_SIZE-1)-(y-FIXED_WS_MIN)/FIXED_WS_RANGE*(IMAGE_SIZE-1)),0,IMAGE_SIZE-1))
-              for x,y in vertices]
-        return fill_poly(m, pv)
+def generate_gt_fixed(poly, start_cfg, end_cfg, steps=150):
+    poly.set_config(start_cfg); start_mask = polygon_to_mask_fixed(poly.get_global_vertices())
+    poly.set_config(end_cfg);   end_mask   = polygon_to_mask_fixed(poly.get_global_vertices())
 
-    poly.set_config(start_cfg); sm = to_mask(poly.get_global_vertices())
-    poly.set_config(end_cfg);   em = to_mask(poly.get_global_vertices())
-
-    steps = max(50, min(200, int(dist/5)))
     swept = np.zeros((IMAGE_SIZE, IMAGE_SIZE), dtype=np.uint8)
-    for s in range(steps+1):
-        t = s/steps
-        c = Config(start_cfg.x+t*(end_cfg.x-start_cfg.x),
-                   start_cfg.y+t*(end_cfg.y-start_cfg.y),
-                   start_cfg.theta+t*(end_cfg.theta-start_cfg.theta))
+    for i in range(steps + 1):
+        t = i / steps
+        c = Config(start_cfg.x + t*(end_cfg.x - start_cfg.x),
+                   start_cfg.y + t*(end_cfg.y - start_cfg.y),
+                   start_cfg.theta + t*(end_cfg.theta - start_cfg.theta))
         poly.set_config(c)
-        swept = np.maximum(swept, to_mask(poly.get_global_vertices()))
+        swept = np.maximum(swept, polygon_to_mask_fixed(poly.get_global_vertices()))
 
-    dx = end_cfg.x-start_cfg.x; dy = end_cfg.y-start_cfg.y
-    dth = np.arctan2(np.sin(end_cfg.theta-start_cfg.theta), np.cos(end_cfg.theta-start_cfg.theta))
-    dp = np.array([dx/FIXED_WS_RANGE, dy/FIXED_WS_RANGE, dth/np.pi], dtype=np.float32)
-    return {'input': np.stack([sm.astype(np.float32), em.astype(np.float32)]),
-            'motion': dp, 'target': swept.astype(np.float32)}
+    return {'start': start_mask, 'end': end_mask, 'swept': swept}
 
 
-def generate_test_samples(shape_lib, object_scale, motion_dist, n=N_TEST):
-    """Generate paired test samples at given scale & motion."""
-    samples_dyn, samples_fix = [], []
-    for _ in range(n):
-        name = np.random.choice(['L','T','U','rectangle','triangle'])
-        if name == 'L':         verts = shape_lib.get_L_shape(object_scale)
-        elif name == 'T':       verts = shape_lib.get_T_shape(object_scale)
-        elif name == 'U':       verts = shape_lib.get_U_shape(object_scale)
-        elif name == 'rectangle':
-            verts = shape_lib.get_rectangle(object_scale, np.random.uniform(1.5,3.5))
-        else:                   verts = shape_lib.get_triangle(object_scale)
+# ==================== Model Prediction (same as d.py) ====================
 
-        x0 = np.random.uniform(200,800); y0 = np.random.uniform(200,800)
-        th0 = np.random.uniform(0, 2*np.pi)
-        d = np.random.uniform(0, 2*np.pi)
-        x1 = x0 + motion_dist*np.cos(d)
-        y1 = y0 + motion_dist*np.sin(d)
-        th1 = th0 + np.random.uniform(-np.pi/2, np.pi/2)
-        sc = Config(x0,y0,th0); ec = Config(x1,y1,th1)
+def predict_proposed(model, poly, start_cfg, end_cfg, device):
+    poly.set_config(start_cfg); sv = poly.get_global_vertices()
+    poly.set_config(end_cfg);   ev = poly.get_global_vertices()
 
-        poly = Polygon(0,0,0,verts)
-        samples_dyn.append(make_sample_dynamic(poly, sc, ec, motion_dist))
-        samples_fix.append(make_sample_fixed(poly, sc, ec, motion_dist))
-    return samples_dyn, samples_fix
+    all_v = sv + ev
+    xs = [v[0] for v in all_v]; ys = [v[1] for v in all_v]
+    cx = (min(xs) + max(xs)) / 2; cy = (min(ys) + max(ys)) / 2
+    ws = max(max(xs) - min(xs), max(ys) - min(ys))
+    sf = (IMAGE_SIZE * TARGET_OBJECT_RATIO) / (ws + 1e-6)
 
+    start_mask = polygon_to_mask_dynamic(sv, cx, cy, sf)
+    end_mask   = polygon_to_mask_dynamic(ev, cx, cy, sf)
 
-# ==================== Evaluation ====================
+    inp = torch.stack([torch.FloatTensor(start_mask),
+                       torch.FloatTensor(end_mask)]).unsqueeze(0).to(device)
 
-def calc_iou(pred, target, threshold=0.5):
-    p = (pred > threshold).float()
-    inter = (p * target).sum()
-    union = p.sum() + target.sum() - inter
-    return ((inter + 1e-6) / (union + 1e-6)).item()
+    dx = end_cfg.x - start_cfg.x
+    dy = end_cfg.y - start_cfg.y
+    dth = np.arctan2(np.sin(end_cfg.theta - start_cfg.theta),
+                     np.cos(end_cfg.theta - start_cfg.theta))
+    bbox_size = max(max(xs) - min(xs), max(ys) - min(ys))
+    motion = torch.FloatTensor([dx/(bbox_size+1e-6), dy/(bbox_size+1e-6),
+                                dth/np.pi]).unsqueeze(0).to(device)
 
-
-def eval_model(model, samples, device):
-    model.eval()
-    ious = []
     with torch.no_grad():
-        for s in samples:
-            inp = torch.FloatTensor(s['input']).unsqueeze(0).to(device)
-            mot = torch.FloatTensor(s['motion']).unsqueeze(0).to(device)
-            tgt = torch.FloatTensor(s['target']).unsqueeze(0).unsqueeze(0).to(device)
-            out = model(inp, mot)
-            ious.append(calc_iou(out, tgt))
-    return float(np.mean(ious))
+        pred = model(inp, motion).squeeze().cpu().numpy()
+    return pred
+
+
+def predict_noscale(model, poly, start_cfg, end_cfg, device):
+    poly.set_config(start_cfg); start_mask = polygon_to_mask_fixed(poly.get_global_vertices())
+    poly.set_config(end_cfg);   end_mask   = polygon_to_mask_fixed(poly.get_global_vertices())
+
+    inp = torch.stack([torch.FloatTensor(start_mask),
+                       torch.FloatTensor(end_mask)]).unsqueeze(0).to(device)
+
+    dx = end_cfg.x - start_cfg.x
+    dy = end_cfg.y - start_cfg.y
+    dth = np.arctan2(np.sin(end_cfg.theta - start_cfg.theta),
+                     np.cos(end_cfg.theta - start_cfg.theta))
+    motion = torch.FloatTensor([dx/FIXED_WS_RANGE, dy/FIXED_WS_RANGE,
+                                dth/np.pi]).unsqueeze(0).to(device)
+
+    with torch.no_grad():
+        pred = model(inp, motion).squeeze().cpu().numpy()
+    return pred
+
+
+# ==================== Metrics ====================
+
+def compute_iou(gt, pred, threshold=0.5):
+    p = (pred > threshold).astype(np.float32)
+    g = gt.astype(np.float32)
+    tp = (p * g).sum()
+    union = p.sum() + g.sum() - tp
+    return float((tp + 1e-6) / (union + 1e-6))
+
+
+def remap_noscale_to_dynamic(pred_n, cx, cy, sf):
+    """Remap NoScale prediction (fixed coords) to dynamic scaling view.
+
+    For each pixel (px, py) in dynamic view, compute its world coordinate,
+    then find where that world coordinate maps in the fixed coordinate image.
+    """
+    # Build remap tables
+    py_arr, px_arr = np.mgrid[0:IMAGE_SIZE, 0:IMAGE_SIZE].astype(np.float32)
+    # Dynamic view: pixel -> world
+    wx = cx + (px_arr - IMAGE_SIZE / 2) / sf
+    wy = cy - (py_arr - IMAGE_SIZE / 2) / sf
+    # World -> fixed pixel
+    map_x = ((wx - FIXED_WS_MIN) / FIXED_WS_RANGE * (IMAGE_SIZE - 1)).astype(np.float32)
+    map_y = ((IMAGE_SIZE - 1) - (wy - FIXED_WS_MIN) / FIXED_WS_RANGE * (IMAGE_SIZE - 1)).astype(np.float32)
+
+    return cv2.remap(pred_n.astype(np.float32), map_x, map_y,
+                     cv2.INTER_NEAREST, borderValue=0)
+
+
+# ==================== Visualization ====================
+
+def make_overlay(gt_mask, pred_bin):
+    """Overlay GT and prediction with unified colors.
+    White=TP, Red=FP, Cyan=FN."""
+    g = gt_mask.astype(np.uint8)
+    p = pred_bin.astype(np.uint8)
+    tp = g & p; fp = p & (~g & 1); fn = g & (~p & 1)
+    img = np.zeros((IMAGE_SIZE, IMAGE_SIZE, 3), dtype=np.uint8)
+    # TP = white (BGR 255,255,255)
+    img[..., 0] += tp * 255; img[..., 1] += tp * 255; img[..., 2] += tp * 255
+    # FP = red (BGR 0,0,255)
+    img[..., 2] += fp * 255
+    # FN = cyan (BGR 255,255,0)
+    img[..., 0] += fn * 255; img[..., 1] += fn * 255
+    return img
+
+
+def save_single_image(r, out_path):
+    """Save one image for a single distance case.
+    Row 1: Start | Proposed | Proposed+GT
+    Row 2: End   | NoScale  | NoScale+GT
+    """
+    cell = 256
+    cols = 3
+    rows = 2
+    pad = 4
+    header_h = 50
+    col_header_h = 25
+    legend_h = 30
+
+    total_w = cols * (cell + pad) + pad
+    total_h = header_h + col_header_h + cell + pad + col_header_h + cell + legend_h
+
+    img = np.ones((total_h, total_w, 3), dtype=np.uint8) * 240
+
+    # Title
+    dist = r['dist']
+    iou_p = r['iou_p']; iou_n = r['iou_n']; gap = iou_p - iou_n
+    sc = r['start_cfg']; ec = r['end_cfg']
+    cv2.putText(img,
+                f"Motion: {dist:.0f}px  |  Proposed IoU: {iou_p:.3f}  "
+                f"NoScale IoU: {iou_n:.3f}  Gap: {gap:+.3f}",
+                (pad, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 2)
+    cv2.putText(img,
+                f"Start: ({sc.x:.0f}, {sc.y:.0f}, {math.degrees(sc.theta):.0f}deg)  "
+                f"End: ({ec.x:.0f}, {ec.y:.0f}, {math.degrees(ec.theta):.0f}deg)",
+                (pad, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (100, 100, 100), 1)
+
+    # Column headers — overlay headers in bold red
+    row1_labels = ["Start", "Proposed", "Proposed + GT"]
+    row1_styles = [(60, 60, 60, 1), (60, 60, 60, 1), (0, 0, 220, 2)]
+    for ci, (cl, (b, g, rv, th)) in enumerate(zip(row1_labels, row1_styles)):
+        cx = ci * (cell + pad) + pad + cell // 2
+        tw = cv2.getTextSize(cl, cv2.FONT_HERSHEY_SIMPLEX, 0.5, th)[0][0]
+        cv2.putText(img, cl, (cx - tw // 2, header_h + 18),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (b, g, rv), th)
+
+    # Prepare masks
+    gt_dyn = r['gt_dyn']
+    start_m = (gt_dyn['start'] * 255).astype(np.uint8)
+    end_m   = (gt_dyn['end'] * 255).astype(np.uint8)
+
+    pred_p_bin = (r['pred_p'] > 0.5).astype(np.uint8)
+    pred_n_bin = (r['pred_n'] > 0.5).astype(np.uint8)
+    proposed_m = (pred_p_bin * 255).astype(np.uint8)
+    noscale_m  = (pred_n_bin * 255).astype(np.uint8)
+
+    ovl_p = make_overlay(gt_dyn['swept'], pred_p_bin)
+    ovl_n = make_overlay(gt_dyn['swept'], pred_n_bin)
+
+    # Row 1 panels: Start | Proposed | Proposed+GT
+    ry1 = header_h + col_header_h
+    for ci, panel in enumerate([start_m, proposed_m, ovl_p]):
+        px = ci * (cell + pad) + pad
+        if panel.ndim == 2:
+            panel = cv2.cvtColor(panel, cv2.COLOR_GRAY2BGR)
+        panel_up = cv2.resize(panel, (cell, cell), interpolation=cv2.INTER_NEAREST)
+        img[ry1:ry1+cell, px:px+cell] = panel_up
+        cv2.rectangle(img, (px, ry1), (px+cell-1, ry1+cell-1), (150, 150, 150), 1)
+
+    # Row 2 headers — overlay header in bold red
+    row2_labels = ["End", "NoScale", "NoScale + GT"]
+    row2_styles = [(60, 60, 60, 1), (60, 60, 60, 1), (0, 0, 220, 2)]
+    for ci, (cl, (b, g, rv, th)) in enumerate(zip(row2_labels, row2_styles)):
+        cx = ci * (cell + pad) + pad + cell // 2
+        tw = cv2.getTextSize(cl, cv2.FONT_HERSHEY_SIMPLEX, 0.5, th)[0][0]
+        cv2.putText(img, cl, (cx - tw // 2, ry1 + cell + col_header_h - 7),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (b, g, rv), th)
+
+    # Row 2 panels: End | NoScale | NoScale+GT
+    ry2_panel = ry1 + cell + col_header_h
+    for ci, panel in enumerate([end_m, noscale_m, ovl_n]):
+        px = ci * (cell + pad) + pad
+        if panel.ndim == 2:
+            panel = cv2.cvtColor(panel, cv2.COLOR_GRAY2BGR)
+        panel_up = cv2.resize(panel, (cell, cell), interpolation=cv2.INTER_NEAREST)
+        img[ry2_panel:ry2_panel+cell, px:px+cell] = panel_up
+        cv2.rectangle(img, (px, ry2_panel), (px+cell-1, ry2_panel+cell-1), (150, 150, 150), 1)
+
+    # Legend
+    ly = ry2_panel + cell + 5
+    cv2.putText(img, "Overlay:  White=TP (correct)   Red=FP (over-predict)   Cyan=FN (missed)",
+                (pad, ly + 15), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (80, 80, 80), 1)
+
+    cv2.imwrite(out_path, img)
+    print(f"  Saved: {out_path}")
+
+
+# ==================== Test Cases ====================
+
+def get_image_cases():
+    """Triangle at target distances matching stat brackets:
+    ~200, ~600, ~1200, ~1800, ~2200, ~2500 px.
+    Triangle scale 3.0, radius ~180."""
+    s = 3.0
+    Tri = [(x*s, y*s) for x, y in [(0, 60), (-52, -30), (52, -30)]]
+    return Tri, [
+        # ~200px
+        ("200px",  Config(400, 500, 0),                        Config(600, 500, math.radians(15))),
+        # ~600px
+        ("600px",  Config(200, 500, math.radians(10)),          Config(800, 500, math.radians(-30))),
+        # ~1200px
+        ("1200px", Config(-100, 500, math.radians(15)),         Config(1100, 500, math.radians(-50))),
+        # ~1800px  (diagonal: 1273 per axis)
+        ("1800px", Config(-200, -200, math.radians(20)),        Config(1073, 1073, math.radians(-60))),
+        # ~2200px  (diagonal: 1556 per axis)
+        ("2200px", Config(-300, -300, math.radians(10)),        Config(1256, 1256, math.radians(-80))),
+        # ~2500px  (diagonal: 1768 per axis)
+        ("2500px", Config(-384, -384, math.radians(0)),         Config(1384, 1384, math.radians(150))),
+    ]
+
+
+def get_stat_cases():
+    """Generate random test cases: 3 shapes x N configs per distance bracket.
+    Returns list of (label, [(verts, start_cfg, end_cfg), ...])."""
+    s = 2.0
+    shapes = [
+        ("L", [(-53.17*s, 81.17*s), (-70.17*s, -47.83*s), (94.83*s, -63.83*s),
+               (90.83*s, -30.83*s), (-29.17*s, -12.83*s), (-33.17*s, -74.17*s)]),
+        ("T", [(x*s, y*s) for x, y in [(-60,40),(-60,20),(-20,20),(-20,-60),(20,-60),(20,20),(60,20),(60,40)]]),
+        ("Tri", [(x*s, y*s) for x, y in [(0,60),(-52,-30),(52,-30)]]),
+    ]
+
+    distance_brackets = [
+        ("~200px",  100,  300),
+        ("~600px",  400,  800),
+        ("~1200px", 1000, 1400),
+        ("~1800px", 1600, 2000),
+        ("~2200px", 2000, 2400),
+        ("~2500px", 2200, 2600),
+    ]
+
+    N_PER_SHAPE = 10
+    rng = np.random.RandomState(42)
+    WS_LO, WS_HI = -500.0, 1500.0
+
+    groups = []
+    for label, d_min, d_max in distance_brackets:
+        cases = []
+        for _, verts in shapes:
+            count = 0
+            for _ in range(5000):
+                if count >= N_PER_SHAPE:
+                    break
+                target = rng.uniform(d_min, d_max)
+                x0 = rng.uniform(WS_LO, WS_HI)
+                y0 = rng.uniform(WS_LO, WS_HI)
+                theta0 = rng.uniform(0, 2 * math.pi)
+                angle = rng.uniform(0, 2 * math.pi)
+                x1 = x0 + target * math.cos(angle)
+                y1 = y0 + target * math.sin(angle)
+                theta1 = theta0 + rng.uniform(-math.pi, math.pi)
+                if WS_LO <= x1 <= WS_HI and WS_LO <= y1 <= WS_HI:
+                    cases.append((verts,
+                                  Config(x0, y0, theta0),
+                                  Config(x1, y1, theta1)))
+                    count += 1
+        groups.append((label, cases))
+
+    return groups
 
 
 # ==================== Main ====================
 
 def main():
+    parser = argparse.ArgumentParser(description="Ablation 2 non-interactive test")
+    parser.add_argument('--out', default=None, help="Output directory (default: ablation2_t2_results/)")
+    args = parser.parse_args()
+
     script_dir = os.path.dirname(os.path.abspath(__file__))
     model_dir = os.path.join(script_dir, 'ablation2_model')
+    out_dir = args.out or os.path.join(script_dir, 'ablation2_t2_results')
+    os.makedirs(out_dir, exist_ok=True)
 
-    path_proposed = os.path.join(model_dir, 'best_proposed_(with_scaling).pth')
-    path_noscale  = os.path.join(model_dir, 'best_no_scaling.pth')
-
-    for p, label in [(path_proposed, 'Proposed'), (path_noscale, 'No Scaling')]:
-        if not os.path.exists(p):
-            print(f"ERROR: {label} model not found: {p}")
-            print("Please run: python ablation2_train.py")
-            sys.exit(1)
+    proposed_path = os.path.join(model_dir, 'best_proposed_(with_scaling).pth')
+    noscale_path  = os.path.join(model_dir, 'best_no_scaling.pth')
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f"Device: {device}")
 
     # Load models
-    model_proposed = SimpleUNetEd7(in_channels=2).to(device)
-    ckpt = torch.load(path_proposed, map_location=device, weights_only=False)
-    model_proposed.load_state_dict(ckpt['model_state_dict'])
-    print(f"Proposed model loaded (Val IoU: {ckpt['val_iou']:.6f})")
+    model_p = SimpleUNetEd7(in_channels=2).to(device)
+    ckpt = torch.load(proposed_path, map_location=device, weights_only=False)
+    model_p.load_state_dict(ckpt['model_state_dict'])
+    model_p.eval()
+    print(f"Proposed loaded (Val IoU: {ckpt.get('val_iou', 'N/A'):.4f})")
 
-    model_noscale = SimpleUNetEd7(in_channels=2).to(device)
-    ckpt = torch.load(path_noscale, map_location=device, weights_only=False)
-    model_noscale.load_state_dict(ckpt['model_state_dict'])
-    print(f"No Scaling model loaded (Val IoU: {ckpt['val_iou']:.6f})")
+    model_n = SimpleUNetEd7(in_channels=2).to(device)
+    ckpt = torch.load(noscale_path, map_location=device, weights_only=False)
+    model_n.load_state_dict(ckpt['model_state_dict'])
+    model_n.eval()
+    print(f"NoScale  loaded (Val IoU: {ckpt.get('val_iou', 'N/A'):.4f})")
 
-    shape_lib = ShapeLibrary()
+    # Warmup
+    with torch.no_grad():
+        dummy = torch.randn(1, 2, 128, 128).to(device)
+        dummy_m = torch.randn(1, 3).to(device)
+        model_p(dummy, dummy_m); model_n(dummy, dummy_m)
 
-    # ---- Table 5: Scale generalization (fixed medium motion ~350 px) ----
-    print("\n" + "=" * 75)
-    print("  Table 5: Scale Generalization (fixed motion ~350 px)")
-    print("=" * 75)
-    print(f"  {'Scale':<14} {'Factor':>6} {'Dist':>10} {'Proposed IoU':>13} {'Ablation IoU':>13} {'Gap':>8}")
-    print("  " + "-" * 70)
+    # ---- Statistical test (3 shapes × 10 configs per distance) ----
+    stat_groups = get_stat_cases()
 
-    scale_tests = [
-        ('Small',      0.5, 'In'),
-        ('Standard',   1.0, 'In'),
-        ('Large',      2.0, 'Boundary'),
-        ('Very Large', 3.0, 'Out'),
-    ]
-    table5 = []
-    for label, scale, dist_label in scale_tests:
-        np.random.seed(SEED)
-        s_dyn, s_fix = generate_test_samples(shape_lib, object_scale=scale, motion_dist=350.0)
-        iou_p = eval_model(model_proposed, s_dyn, device)
-        iou_n = eval_model(model_noscale, s_fix, device)
-        gap = iou_p - iou_n
-        table5.append({'label': label, 'scale': scale, 'training_dist': dist_label,
-                       'proposed_iou': iou_p, 'ablation_iou': iou_n, 'gap': gap})
-        print(f"  {label:<14} {scale:>6.1f} {dist_label:>10} {iou_p:>13.4f} {iou_n:>13.4f} {gap:>+8.4f}")
+    print(f"\n{'='*65}")
+    print(f"  {'Distance':<12} {'N':>4}  {'Proposed':>10} {'NoScale':>10} {'Gap':>8}")
+    print(f"  {'-'*55}")
 
-    # ---- Table 6: Motion generalization (fixed standard scale 1.0) ----
-    print(f"\n{'='*75}")
-    print("  Table 6: Motion Generalization (fixed scale 1.0)")
-    print("=" * 75)
-    print(f"  {'Motion':<14} {'~px':>6} {'Dist':>10} {'Proposed IoU':>13} {'Ablation IoU':>13} {'Gap':>8}")
-    print("  " + "-" * 70)
+    for label, cases in stat_groups:
+        ious_p = []; ious_n = []
+        for verts, start_cfg, end_cfg in cases:
+            poly = Polygon(verts)
+            gt_dyn = generate_gt_dynamic(poly, start_cfg, end_cfg)
+            gt_fix = generate_gt_fixed(poly, start_cfg, end_cfg)
+            pred_p = predict_proposed(model_p, poly, start_cfg, end_cfg, device)
+            pred_n = predict_noscale(model_n, poly, start_cfg, end_cfg, device)
+            ious_p.append(compute_iou(gt_dyn['swept'], pred_p))
+            ious_n.append(compute_iou(gt_fix['swept'], pred_n))
+        avg_p = np.mean(ious_p); avg_n = np.mean(ious_n)
+        print(f"  {label:<12} {len(cases):>4}  {avg_p:>10.4f} {avg_n:>10.4f} {avg_p-avg_n:>+8.4f}")
 
-    motion_tests = [
-        ('Small',      200.0, 'In'),
-        ('Medium',     350.0, 'In'),
-        ('Large',      500.0, 'Out'),
-        ('Very Large', 650.0, 'Out'),
-    ]
-    table6 = []
-    for label, motion_px, dist_label in motion_tests:
-        np.random.seed(SEED)
-        s_dyn, s_fix = generate_test_samples(shape_lib, object_scale=1.0, motion_dist=motion_px)
-        iou_p = eval_model(model_proposed, s_dyn, device)
-        iou_n = eval_model(model_noscale, s_fix, device)
-        gap = iou_p - iou_n
-        table6.append({'label': label, 'motion_px': motion_px, 'training_dist': dist_label,
-                       'proposed_iou': iou_p, 'ablation_iou': iou_n, 'gap': gap})
-        print(f"  {label:<14} {motion_px:>6.0f} {dist_label:>10} {iou_p:>13.4f} {iou_n:>13.4f} {gap:>+8.4f}")
+    print(f"{'='*65}")
 
-    # ---- Save JSON ----
-    json_path = os.path.join(script_dir, 'ablation2_test_results.json')
-    output = {
-        'timestamp': datetime.now().isoformat(),
-        'n_test_per_condition': N_TEST,
-        'seed': SEED,
-        'table5_scale': table5,
-        'table6_motion': table6,
-    }
-    with open(json_path, 'w') as f:
-        json.dump(output, f, indent=2)
-    print(f"\nResults saved: {json_path}")
+    # ---- Image test (single L-shape, 6 separate images) ----
+    img_verts, img_cases = get_image_cases()
+
+    print(f"\nImage cases (Triangle, {len(img_cases)} distances):")
+    for i, (label, start_cfg, end_cfg) in enumerate(img_cases):
+        poly = Polygon(img_verts)
+
+        gt_dyn = generate_gt_dynamic(poly, start_cfg, end_cfg)
+        gt_fix = generate_gt_fixed(poly, start_cfg, end_cfg)
+
+        pred_p = predict_proposed(model_p, poly, start_cfg, end_cfg, device)
+        pred_n = predict_noscale(model_n, poly, start_cfg, end_cfg, device)
+
+        iou_p = compute_iou(gt_dyn['swept'], pred_p)
+        iou_n = compute_iou(gt_fix['swept'], pred_n)
+        dist = math.sqrt((end_cfg.x - start_cfg.x)**2 + (end_cfg.y - start_cfg.y)**2)
+
+        # Remap NoScale prediction to dynamic scaling view for visualization
+        pred_n_dyn = remap_noscale_to_dynamic(
+            pred_n, gt_dyn['cx'], gt_dyn['cy'], gt_dyn['sf'])
+
+        r = {
+            'dist': dist, 'iou_p': iou_p, 'iou_n': iou_n,
+            'start_cfg': start_cfg, 'end_cfg': end_cfg,
+            'gt_dyn': gt_dyn,
+            'pred_p': pred_p,
+            'pred_n': pred_n_dyn,
+        }
+
+        print(f"  [{i+1}/{len(img_cases)}] ~{label}  dist={dist:.0f}px  P:{iou_p:.4f}  N:{iou_n:.4f}  gap:{iou_p-iou_n:+.4f}")
+        save_single_image(r, os.path.join(out_dir, f"motion_{label}.png"))
+
+    print(f"\nAll results saved to: {out_dir}")
 
 
 if __name__ == '__main__':

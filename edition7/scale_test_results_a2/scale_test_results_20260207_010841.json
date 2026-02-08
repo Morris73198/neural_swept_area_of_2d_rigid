@@ -1,0 +1,12 @@
+{
+  "timestamp": "2026-02-07T01:08:41.788275",
+  "test_parameters": {
+    "shape": "\u4e0d\u5c0d\u7a31\u51f9\u591a\u908a\u5f62",
+    "standard_size": 80.0,
+    "translation_ratio": 1.0,
+    "rotation_rad": 1.0471975511965976,
+    "rotation_deg": 59.99999999999999
+  },
+  "level_statistics": {
+    "\u6975\u7aef\u5c0f\u5c3a\u5ea6": {
+      "iou": 

@@ -649,23 +649,27 @@ class GeneralizationTester:
         axes[1, 1].set_title(f'Model Prediction\n(Threshold=0.5)', fontsize=12, fontweight='bold')
         axes[1, 1].axis('off')
 
-        # 差異圖
+        # 差異圖 - 使用更鮮明的顏色
         diff = np.zeros((128, 128, 3))
         gt_binary = gt_data['swept_mask'].astype(np.float32)
 
-        diff[..., 0] = (pred_binary * gt_binary)
-        diff[..., 1] = (pred_binary * gt_binary)
-        diff[..., 2] = (pred_binary * gt_binary)
+        # TP（真陽性）：白色 (1, 1, 1)
+        tp_mask = pred_binary * gt_binary
+        diff[..., 0] = tp_mask  # 紅色通道
+        diff[..., 1] = tp_mask  # 綠色通道
+        diff[..., 2] = tp_mask  # 藍色通道
 
+        # FP（假陽性）：紅色 (1, 0, 0) - 過度預測，鮮艷
         fp_mask = pred_binary * (1 - gt_binary)
-        diff[..., 0] += fp_mask
-        diff[..., 1] += fp_mask
+        diff[..., 0] = np.maximum(diff[..., 0], fp_mask)  # 紅色通道
 
+        # FN（假陰性）：青色 (0, 1, 1) - 漏檢，鮮艷且與紅色對比強
         fn_mask = (1 - pred_binary) * gt_binary
-        diff[..., 2] += fn_mask
+        diff[..., 1] = np.maximum(diff[..., 1], fn_mask)  # 綠色通道
+        diff[..., 2] = np.maximum(diff[..., 2], fn_mask)  # 藍色通道
 
         axes[1, 2].imshow(diff, origin='upper')
-        axes[1, 2].set_title('Difference Map\n(White=TP, Yellow=FP, Blue=FN)',
+        axes[1, 2].set_title('Difference Map\n(White=TP, Red=FP, Cyan=FN)',
                             fontsize=12, fontweight='bold')
         axes[1, 2].axis('off')
 

@@ -525,7 +525,7 @@ def main():
 
         print(f"  loss  train={train_loss:.4f}  val={val_loss:.4f}")
         print(f"  IoU   train={train_iou:.4f}  val={val_iou:.4f}")
-        print(f"  lr={new_lr:.2e}{lr_tag}")
+        print(f"  lr={old_lr:.2e}{lr_tag}")
 
         # ── checkpoint ────────────────────────────────────────────────────────
         improved = val_iou > best_val_iou

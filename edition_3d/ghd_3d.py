@@ -17,18 +17,31 @@ Dataset format (compressed NPZ per sample):
   swept_voxel  : [V, V, V]  uint8   –  swept volume (union along path)
   delta_pose   : [6]        float32 –  (dx,dy,dz)/bbox_size, (droll,dpitch,dyaw)/π
   scale_factor : [1]        float32 –  voxels / mm
-  shape_id     : [1]        int8    –  shape type index  (0=box … 5=cylinder)
+  shape_id     : [1]        int8    –  shape type index  (0=box … 9=hollow_cyl)
 
-3D shapes (analogues of the 2D L/T/U/rect/triangle library):
-  0  Box          – rectangular cuboid
-  1  L-beam       – extrusion of L cross-section along Z
-  2  T-beam       – extrusion of T cross-section along Z
-  3  U-channel    – extrusion of U cross-section along Z
-  4  Tri-prism    – extrusion of isosceles triangle along Z
-  5  Cylinder     – circular cross-section along Z
+3D shapes (analogues of the 2D L/T/U/rect/triangle library + new):
+  0  Box           – rectangular cuboid
+  1  L-beam        – extrusion of L cross-section along Z
+  2  T-beam        – extrusion of T cross-section along Z
+  3  U-channel     – extrusion of U cross-section along Z
+  4  Tri-prism     – extrusion of isosceles triangle along Z
+  5  Cylinder      – circular cross-section along Z
+  6  Ellipsoid     ★ truly 3D (not extruded); 3 independent semi-axes a,b,c
+  7  I-beam        – H/I cross-section (top+bottom flanges + web) along Z
+  8  Plus/cross    – + cross-section along Z; 4-fold XY symmetry
+  9  Hollow cyl    – annular tube (outer radius r_out, inner void r_in) along Z
+
+Shape diversity rationale:
+  Original 6 shapes are all Z-extrusions → rotation around X/Y is non-trivial
+  but rotation around Z only changes the cross-section orientation.
+  New shapes add:
+    • Truly 3D asymmetry  (Ellipsoid: all 3 rotation axes matter equally)
+    • Hollow interior     (HollowCylinder: inner void not swept)
+    • Symmetric flanges   (IBeam: swept volume grows in both Y directions)
+    • Non-rectangular arms(PlusCross: diagonal rotations create complex sweeps)
 
 Usage:
-  python ghd_3d.py           # generate full dataset (5 000 samples)
+  python ghd_3d.py           # generate full dataset (20 000 samples)
   python ghd_3d.py test      # quick test (5 samples + OBJ + slice-plots)
 """
 
@@ -283,31 +296,190 @@ class Cylinder3D:
                 (np.abs(pts[:, 2]) <= self.hh))
 
 
+class Ellipsoid3D:
+    """
+    Ellipsoid: (x/a)² + (y/b)² + (z/c)² ≤ 1
+
+    ⭐ Only truly 3D (non-extruded) shape in the library.
+    Semi-axes a, b, c are independently random, so:
+      – rotating around X, Y, or Z each produces a different silhouette
+      – swept volume depends meaningfully on all three rotation components
+    Covers sphere (a=b=c) as a special case.
+    """
+    name = 'ellipsoid'
+
+    def __init__(self, a: float, b: float, c: float):
+        self.a, self.b, self.c = a, b, c
+
+    def corner_verts(self) -> np.ndarray:
+        """Six axial extrema capture the full bounding box."""
+        a, b, c = self.a, self.b, self.c
+        return np.array([
+            [ a, 0, 0], [-a, 0, 0],
+            [0,  b, 0], [0, -b, 0],
+            [0, 0,  c], [0, 0, -c],
+        ])
+
+    def is_inside(self, pts: np.ndarray) -> np.ndarray:
+        return (pts[:, 0] ** 2 / self.a ** 2 +
+                pts[:, 1] ** 2 / self.b ** 2 +
+                pts[:, 2] ** 2 / self.c ** 2 <= 1.0)
+
+
+class IBeam3D:
+    """
+    I-beam (H-beam): extrusion of I/H cross-section along Z.
+    Cross-section (XY):
+        ########   ← top flange
+           ##      ← web (vertical stem)
+        ########   ← bottom flange
+
+    Symmetric counterpart to T-beam (flanges on both sides).
+    Complex swept volume when rotating around X or Y axis.
+    """
+    name = 'I_beam'
+
+    def __init__(self, fw: float, h: float, d: float, t: float = 0.25):
+        self.hfw = fw / 2   # half flange width
+        self.hh  = h  / 2   # half total height
+        self.hd  = d  / 2   # half extrusion depth
+        self.tw  = t * fw   # web width
+        self.tf  = t * h    # flange thickness
+
+    def corner_verts(self) -> np.ndarray:
+        hfw, hh, hd = self.hfw, self.hh, self.hd
+        return np.array([
+            [-hfw, -hh, -hd], [ hfw, -hh, -hd],
+            [-hfw,  hh, -hd], [ hfw,  hh, -hd],
+            [-hfw, -hh,  hd], [ hfw, -hh,  hd],
+            [-hfw,  hh,  hd], [ hfw,  hh,  hd],
+        ])
+
+    def is_inside(self, pts: np.ndarray) -> np.ndarray:
+        hd_ok  = np.abs(pts[:, 2]) <= self.hd
+        top_fl = ((np.abs(pts[:, 0]) <= self.hfw) &
+                  (pts[:, 1] >= self.hh - self.tf) & (pts[:, 1] <= self.hh))
+        bot_fl = ((np.abs(pts[:, 0]) <= self.hfw) &
+                  (pts[:, 1] >= -self.hh) & (pts[:, 1] <= -self.hh + self.tf))
+        web    = ((np.abs(pts[:, 0]) <= self.tw / 2) &
+                  (np.abs(pts[:, 1]) <= self.hh))
+        return hd_ok & (top_fl | bot_fl | web)
+
+
+class PlusCross3D:
+    """
+    Plus/cross shape: extrusion of + cross-section along Z.
+    Cross-section (XY):  horizontal arm ∪ vertical arm
+
+    4-fold rotational symmetry in XY-plane but lacks diagonal coverage.
+    Rotating 45° produces a ×-shaped silhouette → complex swept volume.
+    arm_length : full span of each arm (tip to tip through centre)
+    arm_width  : width of each arm bar
+    """
+    name = 'plus_cross'
+
+    def __init__(self, arm_length: float, arm_width: float, depth: float):
+        self.hl = arm_length / 2   # half arm length (centre to tip)
+        self.hw = arm_width  / 2   # half arm width
+        self.hd = depth / 2
+
+    def corner_verts(self) -> np.ndarray:
+        """Tips of both arms + depth give the bounding box extrema."""
+        hl, hw, hd = self.hl, self.hw, self.hd
+        tips = np.array([
+            [ hl,  hw, -hd], [ hl, -hw, -hd],
+            [-hl,  hw, -hd], [-hl, -hw, -hd],
+            [ hw,  hl, -hd], [-hw,  hl, -hd],
+            [ hw, -hl, -hd], [-hw, -hl, -hd],
+            [ hl,  hw,  hd], [ hl, -hw,  hd],
+            [-hl,  hw,  hd], [-hl, -hw,  hd],
+            [ hw,  hl,  hd], [-hw,  hl,  hd],
+            [ hw, -hl,  hd], [-hw, -hl,  hd],
+        ])
+        return tips
+
+    def is_inside(self, pts: np.ndarray) -> np.ndarray:
+        hd_ok = np.abs(pts[:, 2]) <= self.hd
+        horiz = (np.abs(pts[:, 0]) <= self.hl) & (np.abs(pts[:, 1]) <= self.hw)
+        vert  = (np.abs(pts[:, 0]) <= self.hw) & (np.abs(pts[:, 1]) <= self.hl)
+        return hd_ok & (horiz | vert)
+
+
+class HollowCylinder3D:
+    """
+    Hollow cylinder (tube): outer radius r_out, inner void radius r_in, along Z.
+
+    The hollow interior is never occupied → its swept volume is more complex
+    than a solid cylinder (model must predict the inner boundary too).
+    r_in / r_out in [0.4, 0.7] gives a thick-walled tube.
+    """
+    name = 'hollow_cyl'
+
+    def __init__(self, r_out: float, r_in: float, height: float):
+        self.r_out2 = r_out ** 2
+        self.r_in2  = r_in  ** 2
+        self.hh     = height / 2
+        self._r_out = r_out   # kept for corner_verts
+
+    def corner_verts(self) -> np.ndarray:
+        """Outer ring defines the bounding box."""
+        r = self._r_out
+        angles = np.linspace(0, 2 * np.pi, 8, endpoint=False)
+        ring = np.column_stack([r * np.cos(angles), r * np.sin(angles)])
+        top = np.column_stack([ring, np.full(8,  self.hh)])
+        bot = np.column_stack([ring, np.full(8, -self.hh)])
+        return np.vstack([top, bot])
+
+    def is_inside(self, pts: np.ndarray) -> np.ndarray:
+        r2 = pts[:, 0] ** 2 + pts[:, 1] ** 2
+        return (r2 >= self.r_in2) & (r2 <= self.r_out2) & (np.abs(pts[:, 2]) <= self.hh)
+
+
 # ── shape registry ────────────────────────────────────────────────────────────
-SHAPE_CLASSES = [Box3D, LBeam3D, TBeam3D, UChannel3D, TriPrism3D, Cylinder3D]
-SHAPE_NAMES   = [cls.name for cls in SHAPE_CLASSES]
+SHAPE_CLASSES = [
+    Box3D, LBeam3D, TBeam3D, UChannel3D, TriPrism3D, Cylinder3D,  # original 6
+    Ellipsoid3D, IBeam3D, PlusCross3D, HollowCylinder3D,           # new 4
+]
+SHAPE_NAMES = [cls.name for cls in SHAPE_CLASSES]
 
 
 def _make_shape(shape_id: int, scale: float):
     """
     Instantiate a shape by ID.  Nominal size ≈ 100 mm × scale.
     Random aspect ratios / wall thicknesses are sampled internally.
+
+    IDs 0-5 : original shapes (extrusions along Z)
+    IDs 6-9 : new shapes for richer dataset diversity
     """
     base = 100.0 * scale
     rng  = np.random.uniform
 
-    if shape_id == 0:                    # Box
+    if shape_id == 0:    # Box
         return Box3D(base * rng(0.5, 2.5), base, base * rng(0.5, 2.5))
-    elif shape_id == 1:                  # L-beam
+    elif shape_id == 1:  # L-beam
         return LBeam3D(base, base, base * rng(0.5, 2.0), t=rng(0.15, 0.35))
-    elif shape_id == 2:                  # T-beam
+    elif shape_id == 2:  # T-beam
         return TBeam3D(base, base, base * rng(0.5, 2.0), t=rng(0.15, 0.35))
-    elif shape_id == 3:                  # U-channel
+    elif shape_id == 3:  # U-channel
         return UChannel3D(base, base, base * rng(0.5, 2.0), t=rng(0.15, 0.35))
-    elif shape_id == 4:                  # Tri-prism
+    elif shape_id == 4:  # Tri-prism
         return TriPrism3D(base, base, base * rng(0.5, 2.0))
-    elif shape_id == 5:                  # Cylinder
+    elif shape_id == 5:  # Cylinder
         return Cylinder3D(base * 0.5, base * rng(0.5, 2.5))
+    elif shape_id == 6:  # Ellipsoid – 3 independent semi-axes → truly 3D asymmetric
+        return Ellipsoid3D(base * rng(0.3, 1.5),
+                           base * rng(0.3, 1.5),
+                           base * rng(0.3, 1.5))
+    elif shape_id == 7:  # I-beam (H-beam) – symmetric flanges top + bottom
+        return IBeam3D(base, base, base * rng(0.5, 2.0), t=rng(0.15, 0.35))
+    elif shape_id == 8:  # Plus/cross – 4-fold XY symmetry, complex diagonal sweeps
+        arm_len = base * rng(0.8, 1.5)
+        arm_w   = base * rng(0.15, 0.40)
+        return PlusCross3D(arm_len, arm_w, base * rng(0.5, 2.0))
+    elif shape_id == 9:  # Hollow cylinder (tube) – inner void complicates swept volume
+        r_out = base * 0.5
+        r_in  = r_out * rng(0.40, 0.70)
+        return HollowCylinder3D(r_out, r_in, base * rng(0.5, 2.5))
     raise ValueError(f"Unknown shape_id {shape_id}")
 
 

@@ -55,10 +55,19 @@ class SweptVolumeDataset3D(Dataset):
       end_voxel    : [V, V, V] uint8
       swept_voxel  : [V, V, V] uint8   ← target
       delta_pose   : [6]       float32  (dx,dy,dz)/bbox, (droll,dpitch,dyaw)/π
+
+    Voxel axis convention (from ghd_3d.py meshgrid indexing='ij'):
+      axis 0 = Z,  axis 1 = Y,  axis 2 = X
+
+    Flip symmetry for ZYX Euler angles (derived from reflection conjugation):
+      Flip X (axis 2): dx→-dx,            dpitch→-dpitch, dyaw→-dyaw
+      Flip Y (axis 1): dy→-dy, droll→-droll,              dyaw→-dyaw
+      Flip Z (axis 0): dz→-dz, droll→-droll, dpitch→-dpitch
     """
 
-    def __init__(self, data_dir: str):
+    def __init__(self, data_dir: str, augment: bool = False):
         self.data_dir = data_dir
+        self.augment  = augment
         self.files = sorted(
             f for f in os.listdir(data_dir)
             if f.startswith('sample_') and f.endswith('.npz')
@@ -72,16 +81,47 @@ class SweptVolumeDataset3D(Dataset):
     def __getitem__(self, idx):
         data = np.load(os.path.join(self.data_dir, self.files[idx]))
 
+        start_v = data['start_voxel'].astype(np.float32)   # [V, V, V]
+        end_v   = data['end_voxel'].astype(np.float32)     # [V, V, V]
+        target  = data['swept_voxel'].astype(np.float32)   # [V, V, V]
+        motion  = data['delta_pose'].astype(np.float32).copy()  # [6]
+
+        if self.augment:
+            # Flip X (voxel axis 2): dx→-dx, dpitch→-dpitch, dyaw→-dyaw
+            if np.random.random() > 0.5:
+                start_v = start_v[:, :, ::-1].copy()
+                end_v   = end_v  [:, :, ::-1].copy()
+                target  = target [:, :, ::-1].copy()
+                motion[0] *= -1   # dx
+                motion[4] *= -1   # dpitch
+                motion[5] *= -1   # dyaw
+
+            # Flip Y (voxel axis 1): dy→-dy, droll→-droll, dyaw→-dyaw
+            if np.random.random() > 0.5:
+                start_v = start_v[:, ::-1, :].copy()
+                end_v   = end_v  [:, ::-1, :].copy()
+                target  = target [:, ::-1, :].copy()
+                motion[1] *= -1   # dy
+                motion[3] *= -1   # droll
+                motion[5] *= -1   # dyaw
+
+            # Flip Z (voxel axis 0): dz→-dz, droll→-droll, dpitch→-dpitch
+            if np.random.random() > 0.5:
+                start_v = start_v[::-1, :, :].copy()
+                end_v   = end_v  [::-1, :, :].copy()
+                target  = target [::-1, :, :].copy()
+                motion[2] *= -1   # dz
+                motion[3] *= -1   # droll
+                motion[4] *= -1   # dpitch
+
         # Inputs: [2, V, V, V]
-        voxels = torch.from_numpy(
-            np.stack([data['start_voxel'], data['end_voxel']], axis=0)
-        ).float()
+        voxels = torch.from_numpy(np.stack([start_v, end_v], axis=0))
 
         # Motion: [6]
-        motion = torch.from_numpy(data['delta_pose'].astype(np.float32))
+        motion = torch.from_numpy(motion)
 
         # Target: [1, V, V, V]
-        target = torch.from_numpy(data['swept_voxel'][None]).float()
+        target = torch.from_numpy(target[None])
 
         return {'voxels': voxels, 'motion': motion, 'target': target}
 
@@ -91,22 +131,24 @@ class SweptVolumeDataset3D(Dataset):
 # =============================================================================
 
 def _enc_block(in_ch: int, out_ch: int) -> nn.Sequential:
-    """Two Conv3d + BN + ReLU layers (encoder block)."""
+    """Two Conv3d + InstanceNorm + ReLU layers (encoder block).
+    InstanceNorm normalises per-sample per-channel → stable at any batch size."""
     return nn.Sequential(
         nn.Conv3d(in_ch,  out_ch, 3, padding=1, bias=False),
-        nn.BatchNorm3d(out_ch), nn.ReLU(inplace=True),
+        nn.InstanceNorm3d(out_ch, affine=True), nn.ReLU(inplace=True),
         nn.Conv3d(out_ch, out_ch, 3, padding=1, bias=False),
-        nn.BatchNorm3d(out_ch), nn.ReLU(inplace=True),
+        nn.InstanceNorm3d(out_ch, affine=True), nn.ReLU(inplace=True),
     )
 
 
 def _dec_block(in_ch: int, out_ch: int) -> nn.Sequential:
-    """Two Conv3d + BN + ReLU layers (decoder block)."""
+    """Two Conv3d + InstanceNorm + ReLU layers (decoder block) with Dropout3d."""
     return nn.Sequential(
         nn.Conv3d(in_ch,  out_ch, 3, padding=1, bias=False),
-        nn.BatchNorm3d(out_ch), nn.ReLU(inplace=True),
+        nn.InstanceNorm3d(out_ch, affine=True), nn.ReLU(inplace=True),
+        nn.Dropout3d(p=0.1),
         nn.Conv3d(out_ch, out_ch, 3, padding=1, bias=False),
-        nn.BatchNorm3d(out_ch), nn.ReLU(inplace=True),
+        nn.InstanceNorm3d(out_ch, affine=True), nn.ReLU(inplace=True),
     )
 
 
@@ -141,9 +183,10 @@ class UNet3D(nn.Module):
         # ── Bottleneck ────────────────────────────────────────────────────────
         self.bottleneck = nn.Sequential(
             nn.Conv3d(b * 8,  b * 16, 3, padding=1, bias=False),
-            nn.BatchNorm3d(b * 16), nn.ReLU(inplace=True),
+            nn.InstanceNorm3d(b * 16, affine=True), nn.ReLU(inplace=True),
+            nn.Dropout3d(p=0.1),
             nn.Conv3d(b * 16, b * 16, 3, padding=1, bias=False),
-            nn.BatchNorm3d(b * 16), nn.ReLU(inplace=True),
+            nn.InstanceNorm3d(b * 16, affine=True), nn.ReLU(inplace=True),
         )                                             # [V/16]  256 → 512
 
         # ── Decoder ──────────────────────────────────────────────────────────
@@ -445,15 +488,19 @@ def main():
     data_dir = find_dataset(args.data)
     print(f"Dataset : {data_dir}")
 
-    full_ds = SweptVolumeDataset3D(data_dir)
-    val_n   = max(1, int(len(full_ds) * args.val_split))
-    train_n = len(full_ds) - val_n
-    train_ds, val_ds = torch.utils.data.random_split(
-        full_ds, [train_n, val_n],
-        generator=torch.Generator().manual_seed(42))
+    # Two dataset objects share the same files; only train set uses augmentation.
+    ds_aug   = SweptVolumeDataset3D(data_dir, augment=True)
+    ds_plain = SweptVolumeDataset3D(data_dir, augment=False)
+    val_n    = max(1, int(len(ds_plain) * args.val_split))
+    train_n  = len(ds_plain) - val_n
+    all_idx  = torch.randperm(len(ds_plain),
+                              generator=torch.Generator().manual_seed(42)).tolist()
+    train_idx, val_idx = all_idx[:train_n], all_idx[train_n:]
+    train_ds = torch.utils.data.Subset(ds_aug,   train_idx)
+    val_ds   = torch.utils.data.Subset(ds_plain, val_idx)
 
-    print(f"  Train samples : {train_n}")
-    print(f"  Val   samples : {val_n}\n")
+    print(f"  Train samples : {train_n}  (augment=True)")
+    print(f"  Val   samples : {val_n}  (augment=False)\n")
 
     train_loader = DataLoader(train_ds, batch_size=args.batch_size,
                               shuffle=True,  num_workers=args.workers,

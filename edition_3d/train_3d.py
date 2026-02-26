@@ -761,6 +761,7 @@ def main():
 
         # periodic checkpoint every 10 epochs
         if epoch % 10 == 0:
+            os.makedirs(ckpt_dir, exist_ok=True)   # guard: re-create if missing
             torch.save({
                 'epoch':            epoch,
                 'model_state_dict': model.state_dict(),

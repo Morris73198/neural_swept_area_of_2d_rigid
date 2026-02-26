@@ -761,7 +761,7 @@ def main():
         interp_steps = 100,
     )
     gen.generate_dataset(
-        n_samples       = 5000,
+        n_samples       = 20000,   # 4× more data: 160K effective samples with 8× flip aug
         difficulty_dist = {'easy': 0.2, 'medium': 0.5, 'hard': 0.3},
         save_dir        = 'dataset_3d',
         vis_every       = 100,

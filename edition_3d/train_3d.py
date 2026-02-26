@@ -127,39 +127,59 @@ class SweptVolumeDataset3D(Dataset):
 
 
 # =============================================================================
-#  3D U-Net  (Ed7 style – early motion fusion)
+#  3D Residual U-Net  (ResUNet3D – Ed7 style with residual blocks)
 # =============================================================================
 
-def _enc_block(in_ch: int, out_ch: int) -> nn.Sequential:
-    """Two Conv3d + InstanceNorm + ReLU layers (encoder block).
-    InstanceNorm normalises per-sample per-channel → stable at any batch size."""
-    return nn.Sequential(
-        nn.Conv3d(in_ch,  out_ch, 3, padding=1, bias=False),
-        nn.InstanceNorm3d(out_ch, affine=True), nn.ReLU(inplace=True),
-        nn.Conv3d(out_ch, out_ch, 3, padding=1, bias=False),
-        nn.InstanceNorm3d(out_ch, affine=True), nn.ReLU(inplace=True),
-    )
+class ResBlock3D(nn.Module):
+    """
+    Residual double-conv block with InstanceNorm.
 
+    Structure:
+        x → Conv-IN-ReLU → [Dropout] → Conv-IN → + skip → ReLU → out
+                                                    ↑
+                                               1×1×1 proj (if in_ch ≠ out_ch)
+                                               else Identity
 
-def _dec_block(in_ch: int, out_ch: int) -> nn.Sequential:
-    """Two Conv3d + InstanceNorm + ReLU layers (decoder block) with Dropout3d."""
-    return nn.Sequential(
-        nn.Conv3d(in_ch,  out_ch, 3, padding=1, bias=False),
-        nn.InstanceNorm3d(out_ch, affine=True), nn.ReLU(inplace=True),
-        nn.Dropout3d(p=0.1),
-        nn.Conv3d(out_ch, out_ch, 3, padding=1, bias=False),
-        nn.InstanceNorm3d(out_ch, affine=True), nn.ReLU(inplace=True),
-    )
+    Using residual connections instead of plain double-conv because:
+      • Better gradient flow → deeper features learnable
+      • Skip path lets the block learn residuals (easier optimisation)
+      • 1×1 projection handles channel changes without extra parameters
+
+    dropout=0.0  → encoder (no regularisation needed, features still raw)
+    dropout=0.05 → decoder & bottleneck (mild regularisation)
+    """
+
+    def __init__(self, in_ch: int, out_ch: int, dropout: float = 0.0):
+        super().__init__()
+        self.body = nn.Sequential(
+            nn.Conv3d(in_ch,  out_ch, 3, padding=1, bias=False),
+            nn.InstanceNorm3d(out_ch, affine=True),
+            nn.ReLU(inplace=True),
+            nn.Dropout3d(dropout) if dropout > 0.0 else nn.Identity(),
+            nn.Conv3d(out_ch, out_ch, 3, padding=1, bias=False),
+            nn.InstanceNorm3d(out_ch, affine=True),
+        )
+        self.skip = (nn.Conv3d(in_ch, out_ch, 1, bias=False)
+                     if in_ch != out_ch else nn.Identity())
+        self.relu = nn.ReLU(inplace=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.relu(self.body(x) + self.skip(x))
 
 
 class UNet3D(nn.Module):
     """
-    3D U-Net with Early Motion Fusion  (Edition-7 style, extended to 3D).
+    3D Residual U-Net with Early Motion Fusion  (ResUNet, Ed7 style).
 
     ⭐  Motion fusion (same as Ed7):
         motion [B, 6] → broadcast → [B, 6, V, V, V]
         concat with voxels [B, 2, V, V, V] → [B, 8, V, V, V]
         → fed into encoder (no separate motion MLP needed)
+
+    ⭐  Residual blocks (vs plain double-conv):
+        Each enc/dec/bottleneck block has a 1×1×1 shortcut path so
+        gradients flow directly to shallow layers and the network can
+        learn fine-grained boundary details that plain conv can't reach.
 
     Args:
         in_ch     : visual input channels (default 2: start + end voxel)
@@ -173,27 +193,22 @@ class UNet3D(nn.Module):
         self.motion_dim = motion_dim
         first_ch = in_ch + motion_dim   # 2 + 6 = 8
 
-        # ── Encoder ──────────────────────────────────────────────────────────
-        self.enc1 = _enc_block(first_ch, b)          # [V]      8  → 32
-        self.enc2 = _enc_block(b,        b * 2)      # [V/2]    32 → 64
-        self.enc3 = _enc_block(b * 2,    b * 4)      # [V/4]    64 → 128
-        self.enc4 = _enc_block(b * 4,    b * 8)      # [V/8]   128 → 256
+        # ── Encoder (no dropout – raw feature extraction) ─────────────────────
+        self.enc1 = ResBlock3D(first_ch, b)          # [V]      8  → 32
+        self.enc2 = ResBlock3D(b,        b * 2)      # [V/2]    32 → 64
+        self.enc3 = ResBlock3D(b * 2,    b * 4)      # [V/4]    64 → 128
+        self.enc4 = ResBlock3D(b * 4,    b * 8)      # [V/8]   128 → 256
         self.pool = nn.MaxPool3d(2, 2)
 
-        # ── Bottleneck ────────────────────────────────────────────────────────
-        self.bottleneck = nn.Sequential(
-            nn.Conv3d(b * 8,  b * 16, 3, padding=1, bias=False),
-            nn.InstanceNorm3d(b * 16, affine=True), nn.ReLU(inplace=True),
-            nn.Dropout3d(p=0.1),
-            nn.Conv3d(b * 16, b * 16, 3, padding=1, bias=False),
-            nn.InstanceNorm3d(b * 16, affine=True), nn.ReLU(inplace=True),
-        )                                             # [V/16]  256 → 512
+        # ── Bottleneck (mild dropout 0.05) ────────────────────────────────────
+        self.bottleneck = ResBlock3D(b * 8, b * 16, dropout=0.05)
+        #                                             # [V/16]  256 → 512
 
-        # ── Decoder ──────────────────────────────────────────────────────────
-        self.dec4 = _dec_block(b * 16 + b * 8,  b * 8)   # 512+256 → 256
-        self.dec3 = _dec_block(b * 8  + b * 4,  b * 4)   # 256+128 → 128
-        self.dec2 = _dec_block(b * 4  + b * 2,  b * 2)   # 128+64  → 64
-        self.dec1 = _dec_block(b * 2  + b,       b)       # 64+32   → 32
+        # ── Decoder (mild dropout 0.05) ───────────────────────────────────────
+        self.dec4 = ResBlock3D(b * 16 + b * 8,  b * 8,  dropout=0.05)  # 512+256→256
+        self.dec3 = ResBlock3D(b * 8  + b * 4,  b * 4,  dropout=0.05)  # 256+128→128
+        self.dec2 = ResBlock3D(b * 4  + b * 2,  b * 2,  dropout=0.05)  # 128+64 →64
+        self.dec1 = ResBlock3D(b * 2  + b,       b,      dropout=0.05)  # 64+32  →32
 
         # ── Output ───────────────────────────────────────────────────────────
         self.out_conv = nn.Conv3d(b, 1, kernel_size=1)

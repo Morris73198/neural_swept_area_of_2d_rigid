@@ -475,7 +475,7 @@ def main():
     criterion = lambda p, t: bce_dice_loss(p, t, alpha=args.alpha)
     optimizer = optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     scheduler = optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode='max', factor=0.5, patience=5, verbose=True)
+        optimizer, mode='max', factor=0.5, patience=5)
     scaler = torch.cuda.amp.GradScaler() if use_amp else None
 
     # ── optional resume ───────────────────────────────────────────────────────

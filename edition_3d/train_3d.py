@@ -2,6 +2,7 @@
 3D Swept Volume Network – Training Script  (train_3d.py)
 =========================================================
 Architecture: 3D Residual U-Net with Dual Motion Fusion + FiLM Conditioning
+             + Attention Gates + Deep Supervision + Boundary-weighted Loss
 
 Key upgrades vs plain ResUNet3D (to push IoU 0.76 → ~0.90):
 
@@ -16,6 +17,25 @@ Key upgrades vs plain ResUNet3D (to push IoU 0.76 → ~0.90):
        FiLM: MotionEncoder MLP → (γ, β) for bottleneck + each decoder level.
        (1+γ)·features + β  (identity-residual, zero-initialized for stability)
        → decoder has direct, scale-aware motion conditioning at every resolution.
+
+  ⭐ Attention Gates on skip connections (NEW):
+       Soft 3D attention gate on each encoder→decoder skip connection.
+       Gate signal from coarser decoder output focuses the skip features
+       on spatially relevant (boundary) regions.
+       att = σ(W_g(g↑) + W_x(x) + b)  →  out = x · att
+       → significantly improves boundary / edge-detail prediction.
+
+  ⭐ Deep Supervision at dec3 + dec2 (NEW):
+       Auxiliary output heads at 1/4 and 1/2 resolution decoder stages.
+       Loss = main_loss + 0.3·aux_dec3_loss + 0.1·aux_dec2_loss
+       → forces intermediate features to carry fine-grained detail;
+          stronger gradient signal reaches early encoder layers.
+
+  ⭐ Boundary-weighted Loss (NEW):
+       Surface voxels of GT swept volume identified via morphological
+       dilation − erosion (max_pool3d trick, no extra params).
+       Loss weight = 1 + boundary_w · boundary_mask at each voxel.
+       → directly penalises errors at the swept-volume surface.
 
   ⭐ Focal + Dice loss (replaces BCE + Dice):
        Focal down-weights easy interior voxels; focuses on hard boundaries.
@@ -34,7 +54,7 @@ Encoder / Decoder channels (default base_ch=32):
   bottleneck: 512    [V/16= 4 ]
   For base_ch=48: use --base_ch 48 (larger, better for complex motions)
 
-Loss: α·Focal(γ=2) + (1−α)·Dice
+Loss: α·Focal(γ=2) + (1−α)·Dice + boundary_w·BoundaryLoss
 Metric: 3D volumetric IoU  (computed on FULL swept = max(pred_residual, union))
 LR schedule: ReduceLROnPlateau (patience=5, factor=0.5, monitor val_iou)
 Checkpointing: best model saved whenever val_iou improves
@@ -45,6 +65,8 @@ Usage:
   python train_3d.py --base_ch 48 --epochs 200    # recommended for IoU ~0.90
   python train_3d.py --voxel_size 32              # lighter (32³ voxels)
   python train_3d.py --batch_size 4               # increase if GPU allows
+  python train_3d.py --resume runs_3d/best_model.pth  # resume (partial load OK)
+  python train_3d.py --no_deep_sup --boundary_w 0  # disable new features
 """
 
 import argparse
@@ -206,6 +228,60 @@ class ResBlock3D(nn.Module):
         return self.relu(self.body(x) + self.skip(x))
 
 
+class AttentionGate3D(nn.Module):
+    """
+    ⭐ Soft 3D Attention Gate for skip connections.
+
+    Focuses skip-connection features on spatially relevant (boundary) regions
+    by gating them with a signal from the coarser decoder output.
+
+    Mechanism:
+        g  : gate signal from decoder  [B, F_g, g_d, g_h, g_w]  (coarse, semantic)
+        x  : skip signal from encoder  [B, F_l, x_d, x_h, x_w]  (fine, spatial)
+
+        g_up = upsample(g) to match x resolution
+        att  = σ( W_g(g_up) + W_x(x) + b )        [B, 1, x_d, x_h, x_w]
+        out  = x * att                              attended skip features
+
+    Benefits:
+      • Suppresses irrelevant background features in skip connections
+      • Focuses decoder on boundary/edge regions where IoU errors occur
+      • Negligible parameter overhead (two 1×1×1 convolutions + 1 output)
+      • Zero-cost at inference: same computation as standard skip concat
+
+    Args:
+        F_g   : channels in gate signal (decoder output channels)
+        F_l   : channels in skip signal (encoder output channels)
+        F_int : intermediate channels (typically F_l // 2)
+    """
+
+    def __init__(self, F_g: int, F_l: int, F_int: int):
+        super().__init__()
+        self.W_g = nn.Conv3d(F_g, F_int, kernel_size=1, bias=True)
+        self.W_x = nn.Conv3d(F_l, F_int, kernel_size=1, bias=False)
+        self.psi = nn.Sequential(
+            nn.Conv3d(F_int, 1, kernel_size=1, bias=True),
+            nn.Sigmoid(),
+        )
+        self.relu = nn.ReLU(inplace=True)
+
+        # Zero-init psi to start as pass-through gate (all attention = 0.5 → sigmoid(0)=0.5)
+        nn.init.zeros_(self.psi[0].weight)
+        nn.init.zeros_(self.psi[0].bias)
+
+    def forward(self, g: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            g : gate signal  [B, F_g, ...]  – from coarser decoder level
+            x : skip signal  [B, F_l, ...]  – from encoder skip connection
+        Returns:
+            attended skip features  [B, F_l, ...]
+        """
+        g_up = F.interpolate(g, size=x.shape[2:], mode='trilinear', align_corners=True)
+        att = self.psi(self.relu(self.W_g(g_up) + self.W_x(x)))  # [B,1,d,h,w]
+        return x * att
+
+
 class MotionEncoder(nn.Module):
     """
     6DOF motion → FiLM (γ, β) conditioning parameters for 5 decoder scales.
@@ -267,37 +343,46 @@ def film_apply(x: torch.Tensor,
 
 class UNet3D(nn.Module):
     """
-    3D Residual U-Net with Dual Motion Fusion  (ResUNet + FiLM, Ed7 style).
+    3D Residual U-Net with Dual Motion Fusion + FiLM + Attention Gates
+    + optional Deep Supervision heads.
 
     ⭐  Early motion fusion (Ed7 style):
         motion [B, 6] → broadcast → [B, 6, V, V, V]
         concat with voxels [B, 2, V, V, V] → [B, 8, V, V, V]
         → gives encoder spatial awareness of motion direction
 
-    ⭐  FiLM decoder conditioning (new):
+    ⭐  FiLM decoder conditioning:
         MotionEncoder MLP: motion [B, 6] → 5 × (γ [B,c], β [B,c])
         Applied after bottleneck and each decoder output:
-          features → γ · features + β
-        → gives decoder direct, scale-aware motion reference at each resolution
+          features → (1+γ) · features + β
+
+    ⭐  Attention Gates (NEW):
+        Each skip connection is gated by the coarser decoder signal.
+        att = σ(W_g(g_up) + W_x(x) + b)  →  skip = x * att
+        → focuses decoder on boundary/edge regions.
+
+    ⭐  Deep Supervision (NEW, optional via deep_sup=True):
+        Auxiliary 1×1×1 conv heads at dec3 (V/4) and dec2 (V/2).
+        Used only during training; forward returns (pred, aux3, aux2).
+        → forces intermediate layers to carry fine-grained spatial detail.
 
     ⭐  Residual blocks (ResUNet-style):
         1×1×1 shortcut path in every enc/dec/bottleneck block
-
-    ⭐  Residual prediction target:
-        Model predicts swept_voxel − union(start, end) (the intermediate-motion
-        extra swept region). Reconstruction: pred_full = max(pred, union).
 
     Args:
         in_ch     : visual input channels (default 2: start + end voxel)
         base_ch   : first encoder output channels (default 32)
         motion_dim: motion vector dimension (default 6 for 6DOF)
+        deep_sup  : enable deep supervision aux heads (default True)
     """
 
-    def __init__(self, in_ch: int = 2, base_ch: int = 32, motion_dim: int = 6):
+    def __init__(self, in_ch: int = 2, base_ch: int = 32,
+                 motion_dim: int = 6, deep_sup: bool = True):
         super().__init__()
         b = base_ch
         self.motion_dim = motion_dim
-        first_ch = in_ch + motion_dim   # 2 + 6 = 8  (keep early broadcast fusion)
+        self.deep_sup   = deep_sup
+        first_ch = in_ch + motion_dim   # 2 + 6 = 8
 
         # ── Encoder (no dropout – raw feature extraction) ─────────────────────
         self.enc1 = ResBlock3D(first_ch, b)          # [V]      8  → b
@@ -312,7 +397,16 @@ class UNet3D(nn.Module):
 
         # ── FiLM motion conditioning for decoder ──────────────────────────────
         self.motion_enc = MotionEncoder(motion_dim, base_ch)
-        self.motion_enc._zero_init_heads()  # start as identity → stable training
+        self.motion_enc._zero_init_heads()
+
+        # ── ⭐ Attention Gates on skip connections (NEW) ───────────────────────
+        # att_N: gate from coarser decoder level N+1, skip from encoder N
+        # F_g = decoder output channels, F_l = encoder skip channels
+        # F_int = F_l // 2  (compact intermediate representation)
+        self.att4 = AttentionGate3D(F_g=b * 16, F_l=b * 8, F_int=b * 4)
+        self.att3 = AttentionGate3D(F_g=b * 8,  F_l=b * 4, F_int=b * 2)
+        self.att2 = AttentionGate3D(F_g=b * 4,  F_l=b * 2, F_int=b)
+        self.att1 = AttentionGate3D(F_g=b * 2,  F_l=b,     F_int=max(b // 2, 1))
 
         # ── Decoder (mild dropout 0.05) ───────────────────────────────────────
         self.dec4 = ResBlock3D(b * 16 + b * 8,  b * 8,  dropout=0.05)
@@ -320,50 +414,77 @@ class UNet3D(nn.Module):
         self.dec2 = ResBlock3D(b * 4  + b * 2,  b * 2,  dropout=0.05)
         self.dec1 = ResBlock3D(b * 2  + b,       b,      dropout=0.05)
 
-        # ── Output ───────────────────────────────────────────────────────────
+        # ── Output head ───────────────────────────────────────────────────────
         self.out_conv = nn.Conv3d(b, 1, kernel_size=1)
 
-    def forward(self, voxels: torch.Tensor, motion: torch.Tensor) -> torch.Tensor:
+        # ── ⭐ Deep Supervision auxiliary heads (NEW, training only) ──────────
+        if self.deep_sup:
+            # aux3: dec3 output → prediction at V/4 resolution
+            self.aux3 = nn.Conv3d(b * 4, 1, kernel_size=1)
+            # aux2: dec2 output → prediction at V/2 resolution
+            self.aux2 = nn.Conv3d(b * 2, 1, kernel_size=1)
+
+    def forward(self, voxels: torch.Tensor, motion: torch.Tensor):
         """
         Args:
             voxels : [B, 2, V, V, V]  – start + end voxel grids
             motion : [B, 6]           – normalised 6DOF delta pose
 
-        Returns:
-            pred   : [B, 1, V, V, V]  – residual swept-volume probability
-                     (beyond union(start, end); reconstruct full via max(pred, union))
+        Returns (training, deep_sup=True):
+            (pred, aux3, aux2)
+              pred : [B, 1, V,   V,   V  ]  – main residual prediction
+              aux3 : [B, 1, V/4, V/4, V/4]  – auxiliary prediction (deep sup)
+              aux2 : [B, 1, V/2, V/2, V/2]  – auxiliary prediction (deep sup)
+
+        Returns (inference, or deep_sup=False):
+            pred : [B, 1, V, V, V]  – residual swept-volume probability
         """
         B, _, V1, V2, V3 = voxels.shape
 
-        # ⭐  Early motion fusion (Ed7 style) – gives encoder spatial context
+        # ⭐  Early motion fusion – gives encoder spatial context
         motion_map = motion.view(B, self.motion_dim, 1, 1, 1).expand(
             B, self.motion_dim, V1, V2, V3)
         x = torch.cat([voxels, motion_map], dim=1)   # [B, 8, V, V, V]
 
         # ⭐  FiLM parameters from motion MLP (5 scales: bn+d4+d3+d2+d1)
-        film = self.motion_enc(motion)               # list of 5 (gamma, beta)
+        film = self.motion_enc(motion)
 
-        # Encoder + skip connections
+        # Encoder
         e1 = self.enc1(x)             # [B, b,    V,    V,    V   ]
         e2 = self.enc2(self.pool(e1)) # [B, b*2,  V/2,  V/2,  V/2 ]
         e3 = self.enc3(self.pool(e2)) # [B, b*4,  V/4,  V/4,  V/4 ]
         e4 = self.enc4(self.pool(e3)) # [B, b*8,  V/8,  V/8,  V/8 ]
         bn = self.bottleneck(self.pool(e4))           # [B, b*16, V/16,V/16,V/16]
 
-        # ⭐  FiLM modulation – bottleneck output
+        # FiLM: bottleneck
         bn = film_apply(bn, *film[0])
 
-        # Decoder + skip concat + FiLM modulation after each dec block
-        d4 = self.dec4(torch.cat([self._up(bn, e4), e4], dim=1))
+        # ⭐ Decoder with attention-gated skip connections + FiLM
+        e4_att = self.att4(g=bn, x=e4)
+        d4 = self.dec4(torch.cat([self._up(bn, e4), e4_att], dim=1))
         d4 = film_apply(d4, *film[1])
-        d3 = self.dec3(torch.cat([self._up(d4, e3), e3], dim=1))
+
+        e3_att = self.att3(g=d4, x=e3)
+        d3 = self.dec3(torch.cat([self._up(d4, e3), e3_att], dim=1))
         d3 = film_apply(d3, *film[2])
-        d2 = self.dec2(torch.cat([self._up(d3, e2), e2], dim=1))
+
+        e2_att = self.att2(g=d3, x=e2)
+        d2 = self.dec2(torch.cat([self._up(d3, e2), e2_att], dim=1))
         d2 = film_apply(d2, *film[3])
-        d1 = self.dec1(torch.cat([self._up(d2, e1), e1], dim=1))
+
+        e1_att = self.att1(g=d2, x=e1)
+        d1 = self.dec1(torch.cat([self._up(d2, e1), e1_att], dim=1))
         d1 = film_apply(d1, *film[4])
 
-        return torch.sigmoid(self.out_conv(d1))   # [B, 1, V, V, V]
+        pred = torch.sigmoid(self.out_conv(d1))   # [B, 1, V, V, V]
+
+        # ⭐ Deep supervision: return aux heads during training
+        if self.deep_sup and self.training:
+            aux3 = torch.sigmoid(self.aux3(d3))   # [B, 1, V/4, V/4, V/4]
+            aux2 = torch.sigmoid(self.aux2(d2))   # [B, 1, V/2, V/2, V/2]
+            return pred, aux3, aux2
+
+        return pred
 
     @staticmethod
     def _up(x: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
@@ -398,14 +519,61 @@ def focal_loss(pred: torch.Tensor, target: torch.Tensor,
     return ((1.0 - pt) ** gamma * bce).mean()
 
 
-def focal_dice_loss(pred: torch.Tensor, target: torch.Tensor,
-                    alpha: float = 0.5, gamma: float = 2.0) -> torch.Tensor:
-    """Combined Focal + Dice loss (α controls balance).
-
-    Replaces BCE+Dice: Focal focuses on hard boundary voxels,
-    Dice handles class imbalance in sparse 3D swept volumes.
+def boundary_loss(pred: torch.Tensor, target: torch.Tensor,
+                  boundary_w: float = 3.0,
+                  kernel_size: int = 3) -> torch.Tensor:
     """
-    return alpha * focal_loss(pred, target, gamma) + (1.0 - alpha) * dice_loss(pred, target)
+    ⭐ Boundary-weighted BCE loss (NEW).
+
+    Identifies surface voxels of the GT swept volume using morphological
+    dilation − erosion (implemented with max_pool3d, no extra parameters).
+
+        dilated  = max_pool3d(target)              ← grown by 1 voxel
+        eroded   = 1 − max_pool3d(1 − target)     ← shrunk by 1 voxel
+        boundary = dilated − eroded                ← surface shell
+
+    Loss weight map = 1 + boundary_w · boundary
+    → boundary voxels receive (1 + boundary_w)× the standard BCE loss.
+
+    Args:
+        pred       : [B, 1, V, V, V]  predicted probabilities
+        target     : [B, 1, V, V, V]  binary ground truth
+        boundary_w : extra weight at boundary voxels (default 3.0)
+        kernel_size: morphological kernel size (default 3 = 1-voxel shell)
+    """
+    pad = kernel_size // 2
+    with torch.no_grad():
+        dilated  = F.max_pool3d(target,       kernel_size, stride=1, padding=pad)
+        eroded   = 1.0 - F.max_pool3d(1.0 - target, kernel_size, stride=1, padding=pad)
+        boundary = (dilated - eroded).clamp(0.0, 1.0)          # [B,1,V,V,V]
+        weight   = 1.0 + boundary_w * boundary                 # [B,1,V,V,V]
+
+    bce = F.binary_cross_entropy(pred, target, reduction='none')
+    return (bce * weight).mean()
+
+
+def combined_loss(pred: torch.Tensor, target: torch.Tensor,
+                  alpha: float = 0.5, gamma: float = 2.0,
+                  bnd_w: float = 0.2) -> torch.Tensor:
+    """
+    ⭐ Combined loss: α·Focal + (1−α)·Dice + bnd_w·BoundaryLoss
+
+    The boundary term directly penalises errors at the swept-volume surface,
+    complementing Focal (which focuses on uncertain voxels) and Dice (which
+    handles class imbalance across the whole volume).
+
+    Args:
+        alpha : weight for Focal loss (0=pure Dice, 1=pure Focal)
+        gamma : Focal loss exponent (default 2)
+        bnd_w : weight for the boundary term (default 0.2)
+                Set to 0 to disable (equivalent to original focal_dice_loss).
+    """
+    fl = focal_loss(pred, target, gamma)
+    dl = dice_loss(pred, target)
+    if bnd_w > 0.0:
+        bl = boundary_loss(pred, target)
+        return alpha * fl + (1.0 - alpha) * dl + bnd_w * bl
+    return alpha * fl + (1.0 - alpha) * dl
 
 
 # =============================================================================
@@ -441,14 +609,33 @@ def train_epoch(model, loader, criterion, optimizer, device, scaler=None):
 
         if scaler is not None:                    # mixed-precision
             with torch.cuda.amp.autocast():
-                pred_residual = model(voxels, motion)
-                loss = criterion(pred_residual, target)
+                result = model(voxels, motion)
+                if isinstance(result, tuple):
+                    pred_residual, aux3, aux2 = result
+                    # Downsample target to auxiliary resolutions
+                    t3 = F.adaptive_avg_pool3d(target, aux3.shape[2:])
+                    t2 = F.adaptive_avg_pool3d(target, aux2.shape[2:])
+                    loss = (criterion(pred_residual, target)
+                            + 0.3 * criterion(aux3, t3)
+                            + 0.1 * criterion(aux2, t2))
+                else:
+                    pred_residual = result
+                    loss = criterion(pred_residual, target)
             scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
         else:
-            pred_residual = model(voxels, motion)
-            loss = criterion(pred_residual, target)
+            result = model(voxels, motion)
+            if isinstance(result, tuple):
+                pred_residual, aux3, aux2 = result
+                t3 = F.adaptive_avg_pool3d(target, aux3.shape[2:])
+                t2 = F.adaptive_avg_pool3d(target, aux2.shape[2:])
+                loss = (criterion(pred_residual, target)
+                        + 0.3 * criterion(aux3, t3)
+                        + 0.1 * criterion(aux2, t2))
+            else:
+                pred_residual = result
+                loss = criterion(pred_residual, target)
             loss.backward()
             optimizer.step()
 
@@ -473,7 +660,7 @@ def validate(model, loader, criterion, device):
         target = batch['target'].to(device)  # residual target
         union  = batch['union'].to(device)   # union(start, end)
 
-        pred_residual = model(voxels, motion)
+        pred_residual = model(voxels, motion)  # always single tensor in eval mode
         loss = criterion(pred_residual, target)
 
         # IoU on FULL swept volume (residual + union reconstruction)
@@ -566,7 +753,7 @@ def plot_curves(history: dict, save_path: str):
     ax1.plot(epochs, history['train_loss'], 'b-o', label='Train', lw=2, ms=4)
     ax1.plot(epochs, history['val_loss'],   'r-s', label='Val',   lw=2, ms=4)
     ax1.set_xlabel('Epoch'); ax1.set_ylabel('Loss')
-    ax1.set_title('Loss (BCE + Dice)'); ax1.legend(); ax1.grid(alpha=0.3)
+    ax1.set_title('Loss'); ax1.legend(); ax1.grid(alpha=0.3)
 
     ax2.plot(epochs, history['train_iou'], 'b-o', label='Train', lw=2, ms=4)
     ax2.plot(epochs, history['val_iou'],   'r-s', label='Val',   lw=2, ms=4)
@@ -588,24 +775,28 @@ def plot_curves(history: dict, save_path: str):
 
 def parse_args():
     p = argparse.ArgumentParser(description='3D Swept Volume Network Training')
-    p.add_argument('--data',       default='dataset_3d',  help='dataset directory')
-    p.add_argument('--save_dir',   default='runs_3d',     help='output directory')
-    p.add_argument('--epochs',     type=int,   default=100)
-    p.add_argument('--batch_size', type=int,   default=2,
+    p.add_argument('--data',        default='dataset_3d',  help='dataset directory')
+    p.add_argument('--save_dir',    default='runs_3d',     help='output directory')
+    p.add_argument('--epochs',      type=int,   default=100)
+    p.add_argument('--batch_size',  type=int,   default=2,
                    help='Keep ≤4 for voxel_size=64 on <16 GB GPU')
-    p.add_argument('--lr',         type=float, default=1e-3)
-    p.add_argument('--base_ch',    type=int,   default=32,
+    p.add_argument('--lr',          type=float, default=1e-3)
+    p.add_argument('--base_ch',     type=int,   default=32,
                    help='First encoder output channels (16=light, 32=default)')
-    p.add_argument('--alpha',      type=float, default=0.5,
-                   help='BCE weight in combined loss (0=pure Dice, 1=pure BCE)')
-    p.add_argument('--voxel_size', type=int,   default=64)
-    p.add_argument('--val_split',  type=float, default=0.1)
-    p.add_argument('--workers',    type=int,   default=2)
-    p.add_argument('--vis_every',  type=int,   default=5,
+    p.add_argument('--alpha',       type=float, default=0.5,
+                   help='Focal weight in combined loss (0=pure Dice, 1=pure Focal)')
+    p.add_argument('--boundary_w',  type=float, default=0.2,
+                   help='Boundary-weighted loss coefficient (0=disabled)')
+    p.add_argument('--no_deep_sup', action='store_true',
+                   help='Disable deep supervision auxiliary heads')
+    p.add_argument('--voxel_size',  type=int,   default=64)
+    p.add_argument('--val_split',   type=float, default=0.1)
+    p.add_argument('--workers',     type=int,   default=2)
+    p.add_argument('--vis_every',   type=int,   default=5,
                    help='Visualise validation samples every N epochs (0=off)')
-    p.add_argument('--amp',        action='store_true',
+    p.add_argument('--amp',         action='store_true',
                    help='Use automatic mixed precision (CUDA only)')
-    p.add_argument('--resume',     default=None,
+    p.add_argument('--resume',      default=None,
                    help='Path to checkpoint to resume training')
     return p.parse_args()
 
@@ -631,6 +822,7 @@ def find_dataset(requested: str) -> str:
 
 def main():
     args = parse_args()
+    deep_sup = not args.no_deep_sup
 
     # ── output dirs ──────────────────────────────────────────────────────────
     os.makedirs(args.save_dir, exist_ok=True)
@@ -645,21 +837,23 @@ def main():
     print(f"\n{'='*64}")
     print("3D Swept Volume Network  –  Training")
     print(f"{'='*64}")
-    print(f"  Device      : {device}"
+    print(f"  Device        : {device}"
           + (" (AMP enabled)" if use_amp else ""))
-    print(f"  Voxel size  : {args.voxel_size}³")
-    print(f"  Base ch     : {args.base_ch}")
-    print(f"  Batch size  : {args.batch_size}")
-    print(f"  Epochs      : {args.epochs}")
-    print(f"  LR          : {args.lr}")
-    print(f"  Loss α      : {args.alpha} (Focal γ=2) + {1-args.alpha:.1f} (Dice)")
+    print(f"  Voxel size    : {args.voxel_size}³")
+    print(f"  Base ch       : {args.base_ch}")
+    print(f"  Batch size    : {args.batch_size}")
+    print(f"  Epochs        : {args.epochs}")
+    print(f"  LR            : {args.lr}")
+    print(f"  Loss α        : {args.alpha} (Focal γ=2) + {1-args.alpha:.1f} (Dice)"
+          + (f" + {args.boundary_w} (Boundary)" if args.boundary_w > 0 else ""))
+    print(f"  Deep sup      : {deep_sup}")
+    print(f"  Attention gates: True")
     print(f"{'='*64}\n")
 
     # ── dataset ──────────────────────────────────────────────────────────────
     data_dir = find_dataset(args.data)
     print(f"Dataset : {data_dir}")
 
-    # Two dataset objects share the same files; only train set uses augmentation.
     ds_aug   = SweptVolumeDataset3D(data_dir, augment=True)
     ds_plain = SweptVolumeDataset3D(data_dir, augment=False)
     val_n    = max(1, int(len(ds_plain) * args.val_split))
@@ -681,16 +875,17 @@ def main():
                               pin_memory=(device.type == 'cuda'))
 
     # ── model ─────────────────────────────────────────────────────────────────
-    model = UNet3D(in_ch=2, base_ch=args.base_ch, motion_dim=6).to(device)
+    model = UNet3D(in_ch=2, base_ch=args.base_ch, motion_dim=6,
+                   deep_sup=deep_sup).to(device)
     total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"Model parameters : {total_params:,}")
 
-    # Estimate GPU memory (rough, per-sample at enc1)
     V = args.voxel_size
     enc1_mb = args.batch_size * (2 + 6 + args.base_ch * 2) * V**3 * 4 / 1e6
     print(f"  Approx peak GPU (enc1 feature maps) : ~{enc1_mb:.0f} MB\n")
 
-    criterion = lambda p, t: focal_dice_loss(p, t, alpha=args.alpha, gamma=2.0)
+    criterion = lambda p, t: combined_loss(
+        p, t, alpha=args.alpha, gamma=2.0, bnd_w=args.boundary_w)
     optimizer = optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     scheduler = optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode='max', factor=0.5, patience=5)
@@ -702,8 +897,15 @@ def main():
     history = dict(train_loss=[], train_iou=[], val_loss=[], val_iou=[])
 
     if args.resume and os.path.isfile(args.resume):
-        ckpt = torch.load(args.resume, map_location=device)
-        model.load_state_dict(ckpt['model_state_dict'])
+        ckpt = torch.load(args.resume, map_location=device, weights_only=False)
+        # strict=False: backbone weights transfer; new components (attn gates,
+        # aux heads) initialise from scratch – safe for architecture upgrades.
+        missing, unexpected = model.load_state_dict(
+            ckpt['model_state_dict'], strict=False)
+        if missing:
+            print(f"  [resume] New params (random init): {len(missing)} keys")
+        if unexpected:
+            print(f"  [resume] Ignored keys: {len(unexpected)}")
         optimizer.load_state_dict(ckpt['optimizer_state_dict'])
         start_epoch  = ckpt.get('epoch', 0) + 1
         best_val_iou = ckpt.get('best_val_iou', 0.0)
@@ -713,8 +915,9 @@ def main():
 
     # ── save config ───────────────────────────────────────────────────────────
     cfg = vars(args)
-    cfg['data_dir'] = data_dir
+    cfg['data_dir']  = data_dir
     cfg['n_params']  = total_params
+    cfg['deep_sup']  = deep_sup
     with open(os.path.join(args.save_dir, 'config.json'), 'w') as f:
         json.dump(cfg, f, indent=2)
 
@@ -759,9 +962,8 @@ def main():
             }, os.path.join(args.save_dir, 'best_model.pth'))
             print(f"  ✓ best model saved  (val_iou={best_val_iou:.4f})")
 
-        # periodic checkpoint every 10 epochs
         if epoch % 10 == 0:
-            os.makedirs(ckpt_dir, exist_ok=True)   # guard: re-create if missing
+            os.makedirs(ckpt_dir, exist_ok=True)
             torch.save({
                 'epoch':            epoch,
                 'model_state_dict': model.state_dict(),
@@ -771,12 +973,10 @@ def main():
                 'config':           cfg,
             }, os.path.join(ckpt_dir, f'ckpt_ep{epoch:04d}.pth'))
 
-        # ── visualisation ────────────────────────────────────────────────────
         if args.vis_every > 0 and epoch % args.vis_every == 0:
             visualize_epoch(model, val_ds, device, epoch, vis_dir, n_samples=4)
             print(f"  ✓ slice-view saved → {vis_dir}/epoch_{epoch:03d}.png")
 
-        # ── curves (always update) ────────────────────────────────────────────
         plot_curves(history, os.path.join(args.save_dir, 'training_curves.png'))
         print()
 

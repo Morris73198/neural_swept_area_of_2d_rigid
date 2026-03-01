@@ -597,7 +597,7 @@ def compute_iou(pred: torch.Tensor, target: torch.Tensor,
 
 def train_epoch(model, loader, criterion, optimizer, device, scaler=None):
     model.train()
-    total_loss = total_iou = 0.0
+    total_main_loss = total_aux_loss = total_iou = 0.0
 
     for batch in tqdm(loader, desc='  Train', leave=False):
         voxels = batch['voxels'].to(device)
@@ -607,46 +607,40 @@ def train_epoch(model, loader, criterion, optimizer, device, scaler=None):
 
         optimizer.zero_grad()
 
-        if scaler is not None:                    # mixed-precision
-            with torch.cuda.amp.autocast():
-                result = model(voxels, motion)
-                if isinstance(result, tuple):
-                    pred_residual, aux3, aux2 = result
-                    # Downsample target to auxiliary resolutions
-                    t3 = F.adaptive_avg_pool3d(target, aux3.shape[2:])
-                    t2 = F.adaptive_avg_pool3d(target, aux2.shape[2:])
-                    loss = (criterion(pred_residual, target)
-                            + 0.3 * criterion(aux3, t3)
-                            + 0.1 * criterion(aux2, t2))
-                else:
-                    pred_residual = result
-                    loss = criterion(pred_residual, target)
-            scaler.scale(loss).backward()
-            scaler.step(optimizer)
-            scaler.update()
-        else:
-            result = model(voxels, motion)
+        def _compute_loss(result):
             if isinstance(result, tuple):
                 pred_residual, aux3, aux2 = result
                 t3 = F.adaptive_avg_pool3d(target, aux3.shape[2:])
                 t2 = F.adaptive_avg_pool3d(target, aux2.shape[2:])
-                loss = (criterion(pred_residual, target)
-                        + 0.3 * criterion(aux3, t3)
-                        + 0.1 * criterion(aux2, t2))
+                main = criterion(pred_residual, target)
+                aux  = 0.3 * criterion(aux3, t3) + 0.1 * criterion(aux2, t2)
+                return pred_residual, main, aux
             else:
-                pred_residual = result
-                loss = criterion(pred_residual, target)
+                main = criterion(result, target)
+                return result, main, torch.zeros(1, device=device)
+
+        if scaler is not None:                    # mixed-precision
+            with torch.cuda.amp.autocast():
+                pred_residual, main_loss, aux_loss = _compute_loss(model(voxels, motion))
+                loss = main_loss + aux_loss
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            pred_residual, main_loss, aux_loss = _compute_loss(model(voxels, motion))
+            loss = main_loss + aux_loss
             loss.backward()
             optimizer.step()
 
         # IoU on FULL swept volume (residual + union reconstruction)
         pred_full = torch.max(pred_residual.detach(), union)
         full_target = torch.clamp(target + union, 0.0, 1.0)
-        total_loss += loss.item()
-        total_iou  += compute_iou(pred_full, full_target)
+        total_main_loss += main_loss.item()
+        total_aux_loss  += aux_loss.item() if isinstance(aux_loss, torch.Tensor) else aux_loss
+        total_iou       += compute_iou(pred_full, full_target)
 
     n = len(loader)
-    return total_loss / n, total_iou / n
+    return total_main_loss / n, total_aux_loss / n, total_iou / n
 
 
 @torch.no_grad()
@@ -929,7 +923,7 @@ def main():
     for epoch in range(start_epoch, args.epochs + 1):
         print(f"Epoch {epoch}/{args.epochs}")
 
-        train_loss, train_iou = train_epoch(
+        train_loss, train_aux_loss, train_iou = train_epoch(
             model, train_loader, criterion, optimizer, device, scaler)
         val_loss,   val_iou   = validate(
             model, val_loader,   criterion, device)
@@ -944,7 +938,10 @@ def main():
         new_lr = optimizer.param_groups[0]['lr']
         lr_tag = f' → {new_lr:.2e} (reduced)' if new_lr < old_lr else ''
 
-        print(f"  loss  train={train_loss:.4f}  val={val_loss:.4f}")
+        # train_loss = main head only (comparable with val_loss)
+        # train_aux_loss = deep supervision auxiliary heads (training signal only)
+        aux_tag = f'  aux={train_aux_loss:.4f}' if train_aux_loss > 0 else ''
+        print(f"  loss  train={train_loss:.4f}  val={val_loss:.4f}{aux_tag}")
         print(f"  IoU   train={train_iou:.4f}  val={val_iou:.4f}")
         print(f"  lr={old_lr:.2e}{lr_tag}")
 

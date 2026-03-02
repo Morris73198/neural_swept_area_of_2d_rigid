@@ -282,6 +282,38 @@ class AttentionGate3D(nn.Module):
         return x * att
 
 
+class Up3D(nn.Module):
+    """
+    ⭐ Learnable 3D upsampling via ConvTranspose3d (replaces trilinear).
+
+    Standard trilinear interpolation is a fixed smooth kernel — it cannot
+    learn to reconstruct sharp edges or thin swept-volume boundaries.
+    ConvTranspose3d (transposed convolution) is a learned upsampling:
+    the kernel weights adapt during training to best recover fine spatial
+    detail from the compressed decoder features.
+
+    Structure:
+        ConvTranspose3d(in_ch, in_ch, kernel=2, stride=2)
+        → doubles spatial resolution along each axis
+        → if output size ≠ ref size (non-power-of-2 inputs), fall back to
+          a single trilinear resize to match exactly
+
+    Args:
+        in_ch : number of input (= output) channels
+    """
+
+    def __init__(self, in_ch: int):
+        super().__init__()
+        self.conv = nn.ConvTranspose3d(in_ch, in_ch, kernel_size=2, stride=2)
+
+    def forward(self, x: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
+        x = self.conv(x)
+        if x.shape[2:] != ref.shape[2:]:
+            x = F.interpolate(x, size=ref.shape[2:],
+                              mode='trilinear', align_corners=True)
+        return x
+
+
 class MotionEncoder(nn.Module):
     """
     6DOF motion → FiLM (γ, β) conditioning parameters for 5 decoder scales.
@@ -399,14 +431,17 @@ class UNet3D(nn.Module):
         self.motion_enc = MotionEncoder(motion_dim, base_ch)
         self.motion_enc._zero_init_heads()
 
-        # ── ⭐ Attention Gates on skip connections (NEW) ───────────────────────
-        # att_N: gate from coarser decoder level N+1, skip from encoder N
-        # F_g = decoder output channels, F_l = encoder skip channels
-        # F_int = F_l // 2  (compact intermediate representation)
+        # ── ⭐ Attention Gates on skip connections ─────────────────────────────
         self.att4 = AttentionGate3D(F_g=b * 16, F_l=b * 8, F_int=b * 4)
         self.att3 = AttentionGate3D(F_g=b * 8,  F_l=b * 4, F_int=b * 2)
         self.att2 = AttentionGate3D(F_g=b * 4,  F_l=b * 2, F_int=b)
         self.att1 = AttentionGate3D(F_g=b * 2,  F_l=b,     F_int=max(b // 2, 1))
+
+        # ── ⭐ Learnable upsampling (ConvTranspose3d) ─────────────────────────
+        self.up_bn  = Up3D(b * 16)   # bottleneck → e4 level
+        self.up_dec4 = Up3D(b * 8)   # d4 → e3 level
+        self.up_dec3 = Up3D(b * 4)   # d3 → e2 level
+        self.up_dec2 = Up3D(b * 2)   # d2 → e1 level
 
         # ── Decoder (mild dropout 0.05) ───────────────────────────────────────
         self.dec4 = ResBlock3D(b * 16 + b * 8,  b * 8,  dropout=0.05)
@@ -459,21 +494,21 @@ class UNet3D(nn.Module):
         # FiLM: bottleneck
         bn = film_apply(bn, *film[0])
 
-        # ⭐ Decoder with attention-gated skip connections + FiLM
+        # ⭐ Decoder: learnable upsample + attention-gated skip + FiLM
         e4_att = self.att4(g=bn, x=e4)
-        d4 = self.dec4(torch.cat([self._up(bn, e4), e4_att], dim=1))
+        d4 = self.dec4(torch.cat([self.up_bn(bn, e4), e4_att], dim=1))
         d4 = film_apply(d4, *film[1])
 
         e3_att = self.att3(g=d4, x=e3)
-        d3 = self.dec3(torch.cat([self._up(d4, e3), e3_att], dim=1))
+        d3 = self.dec3(torch.cat([self.up_dec4(d4, e3), e3_att], dim=1))
         d3 = film_apply(d3, *film[2])
 
         e2_att = self.att2(g=d3, x=e2)
-        d2 = self.dec2(torch.cat([self._up(d3, e2), e2_att], dim=1))
+        d2 = self.dec2(torch.cat([self.up_dec3(d3, e2), e2_att], dim=1))
         d2 = film_apply(d2, *film[3])
 
         e1_att = self.att1(g=d2, x=e1)
-        d1 = self.dec1(torch.cat([self._up(d2, e1), e1_att], dim=1))
+        d1 = self.dec1(torch.cat([self.up_dec2(d2, e1), e1_att], dim=1))
         d1 = film_apply(d1, *film[4])
 
         pred = torch.sigmoid(self.out_conv(d1))   # [B, 1, V, V, V]
@@ -486,10 +521,6 @@ class UNet3D(nn.Module):
 
         return pred
 
-    @staticmethod
-    def _up(x: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
-        """Trilinear upsample to match ref spatial size."""
-        return F.interpolate(x, size=ref.shape[2:], mode='trilinear', align_corners=True)
 
 
 # =============================================================================
@@ -503,6 +534,37 @@ def dice_loss(pred: torch.Tensor, target: torch.Tensor, smooth: float = 1e-6) ->
     inter  = (flat_p * flat_t).sum(dim=1)
     denom  = flat_p.sum(dim=1) + flat_t.sum(dim=1)
     return (1.0 - (2.0 * inter + smooth) / (denom + smooth)).mean()
+
+
+def tversky_loss(pred: torch.Tensor, target: torch.Tensor,
+                 alpha: float = 0.3, beta: float = 0.7,
+                 smooth: float = 1e-6) -> torch.Tensor:
+    """
+    ⭐ Tversky loss (Salehi et al. 2017) – asymmetric Dice for edge detail.
+
+    Tversky = TP / (TP + α·FP + β·FN)
+
+    Setting β > α penalises False Negatives more than False Positives.
+    For swept-volume boundary prediction:
+      FN = missed boundary voxel  → worse for IoU, harder to recover
+      FP = extra boundary voxel   → minor IoU penalty, easy to suppress
+
+    With β=0.7, α=0.3:
+      Missing a thin boundary shell costs 2.3× more than predicting one extra.
+      This asymmetry drives the model to be more recall-oriented at edges.
+
+    Standard Dice is a special case of Tversky with α=β=0.5.
+
+    Args:
+        alpha : FP weight (default 0.3)
+        beta  : FN weight (default 0.7)  ← higher = more recall-oriented
+    """
+    flat_p = pred.reshape(pred.shape[0], -1)
+    flat_t = target.reshape(target.shape[0], -1)
+    tp = (flat_p * flat_t).sum(dim=1)
+    fp = (flat_p * (1.0 - flat_t)).sum(dim=1)
+    fn = ((1.0 - flat_p) * flat_t).sum(dim=1)
+    return (1.0 - (tp + smooth) / (tp + alpha * fp + beta * fn + smooth)).mean()
 
 
 def focal_loss(pred: torch.Tensor, target: torch.Tensor,
@@ -554,26 +616,28 @@ def boundary_loss(pred: torch.Tensor, target: torch.Tensor,
 
 def combined_loss(pred: torch.Tensor, target: torch.Tensor,
                   alpha: float = 0.5, gamma: float = 2.0,
-                  bnd_w: float = 0.2) -> torch.Tensor:
+                  bnd_w: float = 0.5,
+                  tv_alpha: float = 0.3, tv_beta: float = 0.7) -> torch.Tensor:
     """
-    ⭐ Combined loss: α·Focal + (1−α)·Dice + bnd_w·BoundaryLoss
+    ⭐ Combined loss: α·Focal + (1−α)·Tversky(β=0.7) + bnd_w·BoundaryLoss
 
-    The boundary term directly penalises errors at the swept-volume surface,
-    complementing Focal (which focuses on uncertain voxels) and Dice (which
-    handles class imbalance across the whole volume).
+    Tversky replaces Dice: higher FN weight (β=0.7) makes the model more
+    sensitive to missed boundary voxels — directly targeting edge detail.
+    Boundary term focuses gradients at the swept-volume surface shell.
 
     Args:
-        alpha : weight for Focal loss (0=pure Dice, 1=pure Focal)
-        gamma : Focal loss exponent (default 2)
-        bnd_w : weight for the boundary term (default 0.2)
-                Set to 0 to disable (equivalent to original focal_dice_loss).
+        alpha    : Focal weight (0=pure Tversky, 1=pure Focal)
+        gamma    : Focal exponent (default 2)
+        bnd_w    : boundary loss weight (default 0.5); 0 to disable
+        tv_alpha : Tversky FP weight (default 0.3)
+        tv_beta  : Tversky FN weight (default 0.7) — higher = more recall
     """
     fl = focal_loss(pred, target, gamma)
-    dl = dice_loss(pred, target)
+    tl = tversky_loss(pred, target, tv_alpha, tv_beta)
     if bnd_w > 0.0:
         bl = boundary_loss(pred, target)
-        return alpha * fl + (1.0 - alpha) * dl + bnd_w * bl
-    return alpha * fl + (1.0 - alpha) * dl
+        return alpha * fl + (1.0 - alpha) * tl + bnd_w * bl
+    return alpha * fl + (1.0 - alpha) * tl
 
 
 # =============================================================================
@@ -613,7 +677,7 @@ def train_epoch(model, loader, criterion, optimizer, device, scaler=None):
                 t3 = F.adaptive_avg_pool3d(target, aux3.shape[2:])
                 t2 = F.adaptive_avg_pool3d(target, aux2.shape[2:])
                 main = criterion(pred_residual, target)
-                aux  = 0.3 * criterion(aux3, t3) + 0.1 * criterion(aux2, t2)
+                aux  = 0.15 * criterion(aux3, t3) + 0.05 * criterion(aux2, t2)
                 return pred_residual, main, aux
             else:
                 main = criterion(result, target)
@@ -779,8 +843,10 @@ def parse_args():
                    help='First encoder output channels (16=light, 32=default)')
     p.add_argument('--alpha',       type=float, default=0.5,
                    help='Focal weight in combined loss (0=pure Dice, 1=pure Focal)')
-    p.add_argument('--boundary_w',  type=float, default=0.2,
+    p.add_argument('--boundary_w',  type=float, default=0.5,
                    help='Boundary-weighted loss coefficient (0=disabled)')
+    p.add_argument('--tv_beta',     type=float, default=0.7,
+                   help='Tversky FN weight (>0.5 → more recall at boundaries)')
     p.add_argument('--no_deep_sup', action='store_true',
                    help='Disable deep supervision auxiliary heads')
     p.add_argument('--voxel_size',  type=int,   default=64)
@@ -838,8 +904,8 @@ def main():
     print(f"  Batch size    : {args.batch_size}")
     print(f"  Epochs        : {args.epochs}")
     print(f"  LR            : {args.lr}")
-    print(f"  Loss α        : {args.alpha} (Focal γ=2) + {1-args.alpha:.1f} (Dice)"
-          + (f" + {args.boundary_w} (Boundary)" if args.boundary_w > 0 else ""))
+    print(f"  Loss α        : {args.alpha}·Focal + {1-args.alpha:.1f}·Tversky(β={args.tv_beta})"
+          + (f" + {args.boundary_w}·Boundary" if args.boundary_w > 0 else ""))
     print(f"  Deep sup      : {deep_sup}")
     print(f"  Attention gates: True")
     print(f"{'='*64}\n")
@@ -879,7 +945,8 @@ def main():
     print(f"  Approx peak GPU (enc1 feature maps) : ~{enc1_mb:.0f} MB\n")
 
     criterion = lambda p, t: combined_loss(
-        p, t, alpha=args.alpha, gamma=2.0, bnd_w=args.boundary_w)
+        p, t, alpha=args.alpha, gamma=2.0,
+        bnd_w=args.boundary_w, tv_beta=args.tv_beta)
     optimizer = optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     scheduler = optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode='max', factor=0.5, patience=5)

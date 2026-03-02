@@ -314,6 +314,121 @@ class Up3D(nn.Module):
         return x
 
 
+class ASPP3D(nn.Module):
+    """
+    ⭐ 3D Atrous Spatial Pyramid Pooling at the enc3 level (V/4 resolution).
+
+    The boundary of a swept volume is a multi-scale structure:
+    thin surface shells require fine-grained context (small RF),
+    while predicting WHERE the shell is requires coarse motion context (large RF).
+    ASPP captures both simultaneously with parallel dilated convolutions.
+
+    Structure (in_ch → in_ch):
+        Branch r=1 : 3×3×3 conv,         RF = 3  voxels  (local surface normal)
+        Branch r=2 : 3×3×3 dilated d=2,  RF = 5  voxels  (surface neighbourhood)
+        Branch r=4 : 3×3×3 dilated d=4,  RF = 9  voxels  (structural context)
+        Global avg : AdaptiveAvgPool3d(1)          (whole-volume context)
+        → concat 4 × mid_ch → project back to in_ch → residual add to input
+
+    Applied at enc3 (V/4 = 16³ for default V=64):
+      All dilation rates are spatially valid at 16³ resolution.
+      The enhanced features are used both as the skip connection for dec3
+      and as input to enc4 (so the bottleneck also benefits).
+
+    Args:
+        in_ch : number of channels (input and output), default b*4
+        rates : dilation rates for the parallel branches
+    """
+
+    def __init__(self, in_ch: int, rates: tuple = (1, 2, 4)):
+        super().__init__()
+        mid = max(in_ch // 4, 16)   # per-branch channels
+        self.branches = nn.ModuleList([
+            nn.Sequential(
+                nn.Conv3d(in_ch, mid, 3, padding=r, dilation=r, bias=False),
+                nn.InstanceNorm3d(mid, affine=True),
+                nn.ReLU(inplace=True),
+            )
+            for r in rates
+        ])
+        self.gap_branch = nn.Sequential(
+            nn.AdaptiveAvgPool3d(1),
+            nn.Conv3d(in_ch, mid, 1, bias=False),
+            nn.ReLU(inplace=True),
+        )
+        n_branches = len(rates) + 1   # parallel + global
+        self.project = nn.Sequential(
+            nn.Conv3d(mid * n_branches, in_ch, 1, bias=False),
+            nn.InstanceNorm3d(in_ch, affine=True),
+            nn.ReLU(inplace=True),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        feats = [b(x) for b in self.branches]
+        gap   = self.gap_branch(x).expand_as(feats[0])
+        out   = self.project(torch.cat(feats + [gap], dim=1))
+        return out + x   # residual: ASPP enriches features without disrupting flow
+
+
+class HRDetailPath(nn.Module):
+    """
+    ⭐ High-Resolution Detail Path – parallel branch that never loses fine detail.
+
+    The main U-Net path compresses spatial information through 4 levels of
+    max-pooling, irreversibly losing high-frequency boundary information.
+    This lightweight parallel branch operates at 3 scales (V, V/2, V/4)
+    with small receptive-field convolutions, preserving full-resolution
+    edge features throughout.
+
+    The branch features are injected into the decoder via zero-initialized
+    1×1×1 projections (residual addition), so:
+      • At initialisation: zero contribution → training starts identically
+        to the base U-Net (stable).
+      • As training progresses: the projections learn to add boundary-
+        sharpening residuals that the compressed decoder path cannot provide.
+
+    Injection points:
+        hr1 [B, hr_ch, V,   V,   V  ] → add to d1 (full-resolution decoder output)
+        hr2 [B, hr_ch, V/2, V/2, V/2] → add to d2
+        hr3 [B, hr_ch, V/4, V/4, V/4] → add to d3
+
+    Args:
+        in_ch  : input channels (= first_ch = 8 for default settings)
+        hr_ch  : output channels per scale (= base_ch // 2 = 16 by default)
+    """
+
+    def __init__(self, in_ch: int, hr_ch: int):
+        super().__init__()
+        self.pool = nn.MaxPool3d(2, 2)
+        # Scale 1: V  (full resolution)
+        self.s1 = nn.Sequential(
+            nn.Conv3d(in_ch, hr_ch, 3, padding=1, bias=False),
+            nn.InstanceNorm3d(hr_ch, affine=True),
+            nn.ReLU(inplace=True),
+        )
+        # Scale 2: V/2
+        self.s2 = nn.Sequential(
+            nn.Conv3d(hr_ch, hr_ch, 3, padding=1, bias=False),
+            nn.InstanceNorm3d(hr_ch, affine=True),
+            nn.ReLU(inplace=True),
+        )
+        # Scale 3: V/4
+        self.s3 = nn.Sequential(
+            nn.Conv3d(hr_ch, hr_ch, 3, padding=1, bias=False),
+            nn.InstanceNorm3d(hr_ch, affine=True),
+            nn.ReLU(inplace=True),
+        )
+
+    def forward(self, x: torch.Tensor):
+        """
+        Returns (hr1, hr2, hr3) feature maps at V, V/2, V/4 resolutions.
+        """
+        f1 = self.s1(x)               # [B, hr_ch, V,   V,   V  ]
+        f2 = self.s2(self.pool(f1))   # [B, hr_ch, V/2, V/2, V/2]
+        f3 = self.s3(self.pool(f2))   # [B, hr_ch, V/4, V/4, V/4]
+        return f1, f2, f3
+
+
 class MotionEncoder(nn.Module):
     """
     6DOF motion → FiLM (γ, β) conditioning parameters for 5 decoder scales.
@@ -431,6 +546,24 @@ class UNet3D(nn.Module):
         self.motion_enc = MotionEncoder(motion_dim, base_ch)
         self.motion_enc._zero_init_heads()
 
+        # ── ⭐ ASPP: multi-scale context at enc3 (V/4 resolution) ────────────
+        self.aspp = ASPP3D(b * 4, rates=(1, 2, 4))
+
+        # ── ⭐ High-Resolution Detail Path (parallel, never downsamples >2×) ──
+        hr_ch = max(b // 2, 8)
+        self.hr_ch = hr_ch
+        self.hr = HRDetailPath(first_ch, hr_ch)
+        # Zero-init projections: HR features injected as residuals into dec3/2/1
+        # Zero-init → identity at start → stable; learns boundary detail over time
+        def _zero_proj(in_c, out_c):
+            m = nn.Conv3d(in_c, out_c, 1, bias=True)
+            nn.init.zeros_(m.weight)
+            nn.init.zeros_(m.bias)
+            return m
+        self.hr_proj3 = _zero_proj(hr_ch, b * 4)   # inject at d3
+        self.hr_proj2 = _zero_proj(hr_ch, b * 2)   # inject at d2
+        self.hr_proj1 = _zero_proj(hr_ch, b)        # inject at d1
+
         # ── ⭐ Attention Gates on skip connections ─────────────────────────────
         self.att4 = AttentionGate3D(F_g=b * 16, F_l=b * 8, F_int=b * 4)
         self.att3 = AttentionGate3D(F_g=b * 8,  F_l=b * 4, F_int=b * 2)
@@ -438,10 +571,10 @@ class UNet3D(nn.Module):
         self.att1 = AttentionGate3D(F_g=b * 2,  F_l=b,     F_int=max(b // 2, 1))
 
         # ── ⭐ Learnable upsampling (ConvTranspose3d) ─────────────────────────
-        self.up_bn  = Up3D(b * 16)   # bottleneck → e4 level
-        self.up_dec4 = Up3D(b * 8)   # d4 → e3 level
-        self.up_dec3 = Up3D(b * 4)   # d3 → e2 level
-        self.up_dec2 = Up3D(b * 2)   # d2 → e1 level
+        self.up_bn   = Up3D(b * 16)
+        self.up_dec4 = Up3D(b * 8)
+        self.up_dec3 = Up3D(b * 4)
+        self.up_dec2 = Up3D(b * 2)
 
         # ── Decoder (mild dropout 0.05) ───────────────────────────────────────
         self.dec4 = ResBlock3D(b * 16 + b * 8,  b * 8,  dropout=0.05)
@@ -484,31 +617,39 @@ class UNet3D(nn.Module):
         # ⭐  FiLM parameters from motion MLP (5 scales: bn+d4+d3+d2+d1)
         film = self.motion_enc(motion)
 
+        # ⭐  HR Detail Path: parallel branch at V, V/2, V/4 (never loses fine detail)
+        hr1, hr2, hr3 = self.hr(x)   # [B,hr_ch,V], [B,hr_ch,V/2], [B,hr_ch,V/4]
+
         # Encoder
         e1 = self.enc1(x)             # [B, b,    V,    V,    V   ]
         e2 = self.enc2(self.pool(e1)) # [B, b*2,  V/2,  V/2,  V/2 ]
         e3 = self.enc3(self.pool(e2)) # [B, b*4,  V/4,  V/4,  V/4 ]
+        # ⭐  ASPP: enrich e3 with multi-scale boundary context (rates 1,2,4)
+        e3 = self.aspp(e3)            # [B, b*4,  V/4,  V/4,  V/4 ]  (residual)
         e4 = self.enc4(self.pool(e3)) # [B, b*8,  V/8,  V/8,  V/8 ]
         bn = self.bottleneck(self.pool(e4))           # [B, b*16, V/16,V/16,V/16]
 
         # FiLM: bottleneck
         bn = film_apply(bn, *film[0])
 
-        # ⭐ Decoder: learnable upsample + attention-gated skip + FiLM
+        # ⭐ Decoder: learnable upsample + attention-gated skip + FiLM + HR injection
         e4_att = self.att4(g=bn, x=e4)
         d4 = self.dec4(torch.cat([self.up_bn(bn, e4), e4_att], dim=1))
         d4 = film_apply(d4, *film[1])
 
         e3_att = self.att3(g=d4, x=e3)
         d3 = self.dec3(torch.cat([self.up_dec4(d4, e3), e3_att], dim=1))
+        d3 = d3 + self.hr_proj3(hr3)   # ← inject V/4 high-res boundary features
         d3 = film_apply(d3, *film[2])
 
         e2_att = self.att2(g=d3, x=e2)
         d2 = self.dec2(torch.cat([self.up_dec3(d3, e2), e2_att], dim=1))
+        d2 = d2 + self.hr_proj2(hr2)   # ← inject V/2 high-res boundary features
         d2 = film_apply(d2, *film[3])
 
         e1_att = self.att1(g=d2, x=e1)
         d1 = self.dec1(torch.cat([self.up_dec2(d2, e1), e1_att], dim=1))
+        d1 = d1 + self.hr_proj1(hr1)   # ← inject V full-res boundary features
         d1 = film_apply(d1, *film[4])
 
         pred = torch.sigmoid(self.out_conv(d1))   # [B, 1, V, V, V]

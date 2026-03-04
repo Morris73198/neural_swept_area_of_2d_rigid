@@ -757,7 +757,7 @@ def boundary_loss(pred: torch.Tensor, target: torch.Tensor,
 
 def combined_loss(pred: torch.Tensor, target: torch.Tensor,
                   alpha: float = 0.5, gamma: float = 2.0,
-                  bnd_w: float = 0.5,
+                  bnd_w: float = 0.15,
                   tv_alpha: float = 0.3, tv_beta: float = 0.7) -> torch.Tensor:
     """
     ⭐ Combined loss: α·Focal + (1−α)·Tversky(β=0.7) + bnd_w·BoundaryLoss
@@ -984,8 +984,9 @@ def parse_args():
                    help='First encoder output channels (16=light, 32=default)')
     p.add_argument('--alpha',       type=float, default=0.5,
                    help='Focal weight in combined loss (0=pure Dice, 1=pure Focal)')
-    p.add_argument('--boundary_w',  type=float, default=0.5,
-                   help='Boundary-weighted loss coefficient (0=disabled)')
+    p.add_argument('--boundary_w',  type=float, default=0.15,
+                   help='Boundary-weighted loss coefficient (0=disabled). '
+                        'Keep small (0.1-0.2): Focal+Tversky already handle boundaries.')
     p.add_argument('--tv_beta',     type=float, default=0.7,
                    help='Tversky FN weight (>0.5 → more recall at boundaries)')
     p.add_argument('--no_deep_sup', action='store_true',

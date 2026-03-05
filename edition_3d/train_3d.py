@@ -755,30 +755,65 @@ def boundary_loss(pred: torch.Tensor, target: torch.Tensor,
     return (bce * weight).mean()
 
 
+def lovász_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """
+    ⭐ Binary Lovász-Softmax loss (Berman et al. CVPR 2018).
+
+    The tightest convex surrogate of the Jaccard index — directly optimises
+    the IoU metric we care about at test time.
+
+    Unlike Dice/Tversky (smooth upper bounds), Lovász is derived from the
+    exact Jaccard via its Lovász extension. Near the 0.80 plateau where
+    Dice/Tversky gradients drift off-axis, Lovász remains precisely aligned.
+
+    Algorithm O(N log N) per sample:
+        error_i = 1 − p_i · sign(t_i)   (positive = mistake)
+        Sort errors descending → marginal Jaccard gradient per voxel
+        Loss = Σ relu(error_i) · lovász_grad_i
+    """
+    B = pred.shape[0]
+    total = pred.new_zeros(1)
+    for b in range(B):
+        p = pred[b].reshape(-1)
+        t = target[b].reshape(-1).float()
+        signs  = 2.0 * t - 1.0
+        errors = 1.0 - p * signs
+        errors_sorted, perm = torch.sort(errors, descending=True)
+        t_sorted = t[perm]
+        gts   = t_sorted.sum()
+        inter = gts - t_sorted.cumsum(0)
+        union = gts + (1.0 - t_sorted).cumsum(0)
+        jac   = 1.0 - inter / union.clamp(min=1e-6)
+        if jac.numel() > 1:
+            jac[1:] = jac[1:] - jac[:-1]
+        total = total + (F.relu(errors_sorted) * jac.detach()).sum()
+    return total / B
+
+
 def combined_loss(pred: torch.Tensor, target: torch.Tensor,
-                  alpha: float = 0.5, gamma: float = 2.0,
+                  alpha: float = 0.3, gamma: float = 2.0,
                   bnd_w: float = 0.15,
                   tv_alpha: float = 0.3, tv_beta: float = 0.7) -> torch.Tensor:
     """
-    ⭐ Combined loss: α·Focal + (1−α)·Tversky(β=0.7) + bnd_w·BoundaryLoss
+    ⭐ Combined loss: Lovász + α·Focal + bnd_w·BoundaryLoss
 
-    Tversky replaces Dice: higher FN weight (β=0.7) makes the model more
-    sensitive to missed boundary voxels — directly targeting edge detail.
-    Boundary term focuses gradients at the swept-volume surface shell.
+    Lovász is the primary signal — directly optimises IoU and breaks
+    the 0.80 plateau where Focal+Tversky gradients become misaligned.
+
+    Focal (α=0.3) kept as supplement for stable early-epoch convergence.
+    Boundary loss adds focused surface supervision at small cost.
 
     Args:
-        alpha    : Focal weight (0=pure Tversky, 1=pure Focal)
-        gamma    : Focal exponent (default 2)
-        bnd_w    : boundary loss weight (default 0.5); 0 to disable
-        tv_alpha : Tversky FP weight (default 0.3)
-        tv_beta  : Tversky FN weight (default 0.7) — higher = more recall
+        alpha : Focal supplement weight (default 0.3)
+        gamma : Focal exponent (default 2)
+        bnd_w : boundary loss weight (default 0.15); 0 to disable
     """
+    lv = lovász_loss(pred, target)
     fl = focal_loss(pred, target, gamma)
-    tl = tversky_loss(pred, target, tv_alpha, tv_beta)
+    loss = lv + alpha * fl
     if bnd_w > 0.0:
-        bl = boundary_loss(pred, target)
-        return alpha * fl + (1.0 - alpha) * tl + bnd_w * bl
-    return alpha * fl + (1.0 - alpha) * tl
+        loss = loss + bnd_w * boundary_loss(pred, target)
+    return loss
 
 
 # =============================================================================
@@ -988,7 +1023,11 @@ def parse_args():
                    help='Boundary-weighted loss coefficient (0=disabled). '
                         'Keep small (0.1-0.2): Focal+Tversky already handle boundaries.')
     p.add_argument('--tv_beta',     type=float, default=0.7,
-                   help='Tversky FN weight (>0.5 → more recall at boundaries)')
+                   help='Tversky FN weight (kept for compat; Lovász is now primary)')
+    p.add_argument('--cosine_lr',   action='store_true',
+                   help='Use CosineAnnealingLR instead of ReduceLROnPlateau. '
+                        'Recommended: avoids premature LR collapse. '
+                        'Use with --epochs 150 for best results.')
     p.add_argument('--no_deep_sup', action='store_true',
                    help='Disable deep supervision auxiliary heads')
     p.add_argument('--voxel_size',  type=int,   default=64)
@@ -1046,8 +1085,9 @@ def main():
     print(f"  Batch size    : {args.batch_size}")
     print(f"  Epochs        : {args.epochs}")
     print(f"  LR            : {args.lr}")
-    print(f"  Loss α        : {args.alpha}·Focal + {1-args.alpha:.1f}·Tversky(β={args.tv_beta})"
+    print(f"  Loss          : Lovász + {args.alpha}·Focal"
           + (f" + {args.boundary_w}·Boundary" if args.boundary_w > 0 else ""))
+    print(f"  LR schedule   : {'CosineAnnealing' if args.cosine_lr else 'ReduceLROnPlateau'}")
     print(f"  Deep sup      : {deep_sup}")
     print(f"  Attention gates: True")
     print(f"{'='*64}\n")
@@ -1087,11 +1127,16 @@ def main():
     print(f"  Approx peak GPU (enc1 feature maps) : ~{enc1_mb:.0f} MB\n")
 
     criterion = lambda p, t: combined_loss(
-        p, t, alpha=args.alpha, gamma=2.0,
-        bnd_w=args.boundary_w, tv_beta=args.tv_beta)
+        p, t, alpha=args.alpha, gamma=2.0, bnd_w=args.boundary_w)
     optimizer = optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
-    scheduler = optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode='max', factor=0.5, patience=5)
+    if args.cosine_lr:
+        # Smooth decay 1e-3 → 1e-6 over all epochs; no premature LR collapse.
+        # Recommended with --epochs 150 to allow full cosine cycle.
+        scheduler = optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=args.epochs, eta_min=1e-6)
+    else:
+        scheduler = optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer, mode='max', factor=0.5, patience=5)
     scaler = torch.cuda.amp.GradScaler() if use_amp else None
 
     # ── optional resume ───────────────────────────────────────────────────────
@@ -1143,9 +1188,12 @@ def main():
         history['val_iou'].append(val_iou)
 
         old_lr = optimizer.param_groups[0]['lr']
-        scheduler.step(val_iou)
+        if args.cosine_lr:
+            scheduler.step()          # CosineAnnealingLR: step every epoch
+        else:
+            scheduler.step(val_iou)   # ReduceLROnPlateau: step with metric
         new_lr = optimizer.param_groups[0]['lr']
-        lr_tag = f' → {new_lr:.2e} (reduced)' if new_lr < old_lr else ''
+        lr_tag = f' → {new_lr:.2e} (reduced)' if new_lr < old_lr * 0.99 else ''
 
         # train_loss = main head only (comparable with val_loss)
         # train_aux_loss = deep supervision auxiliary heads (training signal only)

@@ -910,57 +910,105 @@ def validate(model, loader, criterion, device):
 
 
 # =============================================================================
-#  3-D Diagnostic Output  (TP / FP / FN / TN label volumes)
+#  3-D Diagnostic Output  (TP / FP / FN / TN as OBJ meshes)
 # =============================================================================
-# Label encoding
-#   0 = TN  –  background, correctly ignored          (omitted from 3-D view)
-#   1 = TP  –  swept voxel, correctly predicted       → green
-#   2 = FP  –  background voxel, wrongly predicted    → red
-#   3 = FN  –  swept voxel, missed by model           → blue
+# Each epoch writes one OBJ + MTL pair per validation sample.
+# The three non-TN classes are separate mesh groups with distinct colours:
+#
+#   TP  →  green   (0.1, 0.8, 0.1)   swept voxel, correctly predicted
+#   FP  →  red     (0.9, 0.1, 0.1)   background, wrongly predicted
+#   FN  →  blue    (0.1, 0.3, 0.9)   swept voxel, missed by model
 #
 # Output per epoch (in  <save_dir>/vis/epoch_NNN/):
-#   sample_K_labels.nii.gz   – 4-label map, open in ITK-SNAP / 3D Slicer
-#   sample_K_pred.nii.gz     – raw predicted probability [0,1]
-#   sample_K_gt.nii.gz       – binary ground-truth swept volume
-#   epoch_NNN_summary.txt    – per-sample TP/FP/FN/TN voxel counts + IoU
+#   sample_KK.obj            – open in Blender / MeshLab / Windows 3D Viewer
+#   sample_KK.mtl            – material colours (auto-loaded with OBJ)
+#   epoch_NNN_summary.txt    – per-sample TP/FP/FN/TN counts, IoU, Prec, Rec
 # =============================================================================
 
-try:
-    import nibabel as nib
-    _HAVE_NIBABEL = True
-except ImportError:
-    _HAVE_NIBABEL = False
+from skimage.measure import marching_cubes
 
 
-def _save_nii(arr: np.ndarray, path: str) -> None:
-    """Save a numpy array as NIfTI-1 (.nii.gz). Falls back to .npy."""
-    if _HAVE_NIBABEL:
-        img = nib.Nifti1Image(arr.astype(np.float32), affine=np.eye(4))
-        nib.save(img, path)
-    else:
-        np.save(path.replace('.nii.gz', '.npy'), arr)
+# ── colour table: label_id → (name, R, G, B) ─────────────────────────────────
+_LABEL_META = {
+    1: ('TP', 0.10, 0.80, 0.10),
+    2: ('FP', 0.90, 0.10, 0.10),
+    3: ('FN', 0.10, 0.30, 0.90),
+}
+
+
+def _write_mtl(path: str) -> None:
+    """Write a .mtl file with one material per label class."""
+    lines = []
+    for lid, (name, r, g, b) in _LABEL_META.items():
+        lines += [
+            f'newmtl {name}',
+            f'Kd {r:.3f} {g:.3f} {b:.3f}',
+            f'Ka 0.1 0.1 0.1',
+            f'Ks 0.0 0.0 0.0',
+            '',
+        ]
+    with open(path, 'w') as f:
+        f.write('\n'.join(lines))
+
+
+def _label_to_obj(label: np.ndarray, obj_path: str,
+                  mtl_name: str, step_size: int = 2) -> None:
+    """
+    Convert a uint8 label volume (0=TN,1=TP,2=FP,3=FN) to a single OBJ file
+    with one mesh group per non-TN class.
+
+    step_size=2 halves the marching-cubes resolution for smaller files;
+    set to 1 for full resolution.
+    """
+    mtl_lines  = [f'mtllib {mtl_name}']
+    v_offset   = 0                          # running vertex index base (1-indexed)
+
+    for lid, (name, *_) in _LABEL_META.items():
+        mask = (label == lid).astype(np.float32)
+        if mask.sum() == 0:
+            continue
+        try:
+            verts, faces, _, _ = marching_cubes(mask, level=0.5, step_size=step_size)
+        except (ValueError, RuntimeError):
+            continue                         # label has no surface
+
+        mtl_lines.append(f'\ng {name}')
+        mtl_lines.append(f'usemtl {name}')
+        for v in verts:
+            mtl_lines.append(f'v {v[0]:.4f} {v[1]:.4f} {v[2]:.4f}')
+        for f_ in faces:
+            # OBJ faces are 1-indexed; shift by running offset
+            a, b, c = f_[0]+v_offset+1, f_[1]+v_offset+1, f_[2]+v_offset+1
+            mtl_lines.append(f'f {a} {b} {c}')
+        v_offset += len(verts)
+
+    with open(obj_path, 'w') as f:
+        f.write('\n'.join(mtl_lines) + '\n')
 
 
 def save_3d_diagnostics(model, dataset, device, epoch: int,
                         save_dir: str, n_samples: int = 4,
                         threshold: float = 0.5) -> None:
     """
-    For each validation sample save NIfTI volumes that show exactly where
+    For each validation sample write an OBJ mesh that shows exactly where
     the model succeeds and fails in 3-D space.
 
-    Label map (sample_K_labels.nii.gz):
-        0 = TN   background, correctly left empty
-        1 = TP   swept voxel, correctly filled
-        2 = FP   background voxel, wrongly filled  (over-prediction)
-        3 = FN   swept voxel, missed               (under-prediction)
+    Mesh groups:
+        TP (green) – swept voxel, correctly predicted
+        FP (red)   – background voxel, wrongly predicted  (over-prediction)
+        FN (blue)  – swept voxel, missed by model         (under-prediction)
 
-    Open in ITK-SNAP:  File > Open Main Image → sample_K_gt.nii.gz
-                       Segmentation > Open → sample_K_labels.nii.gz
-    Open in 3D Slicer: drag-and-drop all .nii.gz files at once.
+    Open in Blender  : File > Import > Wavefront (.obj)
+    Open in MeshLab  : File > Import Mesh
+    Open in Windows  : double-click the .obj file (3D Viewer)
     """
     model.eval()
     epoch_dir = os.path.join(save_dir, f'epoch_{epoch:03d}')
     os.makedirs(epoch_dir, exist_ok=True)
+
+    # shared MTL file for all samples this epoch
+    mtl_filename = f'epoch_{epoch:03d}_colors.mtl'
+    _write_mtl(os.path.join(epoch_dir, mtl_filename))
 
     indices = np.random.choice(len(dataset), min(n_samples, len(dataset)), replace=False)
     summary_lines = [
@@ -992,26 +1040,32 @@ def save_3d_diagnostics(model, dataset, device, epoch: int,
             label[(gt == 1) & (pred_bin == 1)] = 1   # TP
             label[(gt == 0) & (pred_bin == 1)] = 2   # FP
             label[(gt == 1) & (pred_bin == 0)] = 3   # FN
-            # TN = 0 (default)
+            # TN = 0 (default, not rendered)
 
             tp = int((label == 1).sum())
             fp = int((label == 2).sum())
             fn = int((label == 3).sum())
             tn = int((label == 0).sum())
-            iou      = tp / (tp + fp + fn + 1e-6)
-            prec     = tp / (tp + fp + 1e-6)
-            rec      = tp / (tp + fn + 1e-6)
+            iou  = tp / (tp + fp + fn + 1e-6)
+            prec = tp / (tp + fp + 1e-6)
+            rec  = tp / (tp + fn + 1e-6)
 
-            # ── save NIfTI files ──────────────────────────────────────────────
+            # ── save OBJ mesh ─────────────────────────────────────────────────
             base = os.path.join(epoch_dir, f'sample_{k:02d}')
-            _save_nii(label.astype(np.float32), base + '_labels.nii.gz')
-            _save_nii(pred_prob,                base + '_pred.nii.gz')
-            _save_nii(gt.astype(np.float32),    base + '_gt.nii.gz')
+            _label_to_obj(label, base + '.obj', mtl_filename)
 
             summary_lines.append(
                 f"{k:>6}  {iou:>6.4f}  {tp:>8}  {fp:>8}  {fn:>8}  {tn:>10}  "
                 f"{prec:>6.4f}  {rec:>6.4f}"
             )
+
+    summary_text = "\n".join(summary_lines) + "\n"
+    summary_path = os.path.join(epoch_dir, f'epoch_{epoch:03d}_summary.txt')
+    with open(summary_path, 'w') as f:
+        f.write(summary_text)
+    print(summary_text, end='')
+
+
 
     summary_text = "\n".join(summary_lines) + "\n"
     summary_path = os.path.join(epoch_dir, f'epoch_{epoch:03d}_summary.txt')

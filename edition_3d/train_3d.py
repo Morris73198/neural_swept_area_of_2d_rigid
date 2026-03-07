@@ -910,75 +910,114 @@ def validate(model, loader, criterion, device):
 
 
 # =============================================================================
-#  Visualisation (middle-slice 2D views)
+#  3-D Diagnostic Output  (TP / FP / FN / TN label volumes)
+# =============================================================================
+# Label encoding
+#   0 = TN  –  background, correctly ignored          (omitted from 3-D view)
+#   1 = TP  –  swept voxel, correctly predicted       → green
+#   2 = FP  –  background voxel, wrongly predicted    → red
+#   3 = FN  –  swept voxel, missed by model           → blue
+#
+# Output per epoch (in  <save_dir>/vis/epoch_NNN/):
+#   sample_K_labels.nii.gz   – 4-label map, open in ITK-SNAP / 3D Slicer
+#   sample_K_pred.nii.gz     – raw predicted probability [0,1]
+#   sample_K_gt.nii.gz       – binary ground-truth swept volume
+#   epoch_NNN_summary.txt    – per-sample TP/FP/FN/TN voxel counts + IoU
 # =============================================================================
 
-def visualize_epoch(model, dataset, device, epoch: int,
-                    save_dir: str, n_samples: int = 4):
+try:
+    import nibabel as nib
+    _HAVE_NIBABEL = True
+except ImportError:
+    _HAVE_NIBABEL = False
+
+
+def _save_nii(arr: np.ndarray, path: str) -> None:
+    """Save a numpy array as NIfTI-1 (.nii.gz). Falls back to .npy."""
+    if _HAVE_NIBABEL:
+        img = nib.Nifti1Image(arr.astype(np.float32), affine=np.eye(4))
+        nib.save(img, path)
+    else:
+        np.save(path.replace('.nii.gz', '.npy'), arr)
+
+
+def save_3d_diagnostics(model, dataset, device, epoch: int,
+                        save_dir: str, n_samples: int = 4,
+                        threshold: float = 0.5) -> None:
     """
-    Save a grid of middle-slice (XY) views for n_samples validation examples.
-    Columns: Start  |  End  |  GT Swept  |  Prediction  |  Overlay
+    For each validation sample save NIfTI volumes that show exactly where
+    the model succeeds and fails in 3-D space.
+
+    Label map (sample_K_labels.nii.gz):
+        0 = TN   background, correctly left empty
+        1 = TP   swept voxel, correctly filled
+        2 = FP   background voxel, wrongly filled  (over-prediction)
+        3 = FN   swept voxel, missed               (under-prediction)
+
+    Open in ITK-SNAP:  File > Open Main Image → sample_K_gt.nii.gz
+                       Segmentation > Open → sample_K_labels.nii.gz
+    Open in 3D Slicer: drag-and-drop all .nii.gz files at once.
     """
     model.eval()
-    os.makedirs(save_dir, exist_ok=True)
+    epoch_dir = os.path.join(save_dir, f'epoch_{epoch:03d}')
+    os.makedirs(epoch_dir, exist_ok=True)
 
     indices = np.random.choice(len(dataset), min(n_samples, len(dataset)), replace=False)
-    fig, axes = plt.subplots(n_samples, 5, figsize=(20, 4 * n_samples))
-    if n_samples == 1:
-        axes = axes[None]
+    summary_lines = [
+        f"Epoch {epoch:03d}  –  3-D Diagnostic Summary",
+        f"Threshold = {threshold}",
+        f"{'Sample':>6}  {'IoU':>6}  {'TP':>8}  {'FP':>8}  {'FN':>8}  {'TN':>10}  "
+        f"{'Prec':>6}  {'Rec':>6}",
+        "-" * 66,
+    ]
 
     with torch.no_grad():
-        for row, idx in enumerate(indices):
-            sample   = dataset[idx]
-            vox      = sample['voxels'].unsqueeze(0).to(device)
-            mot      = sample['motion'].unsqueeze(0).to(device)
-            union_t  = sample['union'].unsqueeze(0).to(device)   # [1,1,V,V,V]
+        for k, idx in enumerate(indices):
+            sample  = dataset[idx]
+            vox     = sample['voxels'].unsqueeze(0).to(device)
+            mot     = sample['motion'].unsqueeze(0).to(device)
+            union_t = sample['union'].unsqueeze(0).to(device)
 
-            # ⭐ Residual prediction → reconstruct full swept volume
-            pred_res  = model(vox, mot)                           # residual proba
-            pred_full = torch.max(pred_res, union_t)              # full swept pred
+            pred_res  = model(vox, mot)
+            pred_full = torch.max(pred_res, union_t)
+            pred_prob = pred_full.squeeze().cpu().numpy()          # [V,V,V] float
 
-            pred_vol = pred_full.squeeze().cpu().numpy()          # [V,V,V]
+            union_np = sample['union'].squeeze().numpy()
+            resid_np = sample['target'].squeeze().numpy()
+            gt       = (np.maximum(union_np, resid_np) > 0.5).astype(np.uint8)
+            pred_bin = (pred_prob > threshold).astype(np.uint8)
 
-            # Full GT: union + residual target
-            union_np = sample['union'].squeeze().numpy()          # [V,V,V]
-            resid_np = sample['target'].squeeze().numpy()         # [V,V,V]
-            gt_vol   = np.maximum(union_np, resid_np)             # full swept GT
+            # ── TP / FP / FN / TN label map ──────────────────────────────────
+            label = np.zeros_like(gt, dtype=np.uint8)
+            label[(gt == 1) & (pred_bin == 1)] = 1   # TP
+            label[(gt == 0) & (pred_bin == 1)] = 2   # FP
+            label[(gt == 1) & (pred_bin == 0)] = 3   # FN
+            # TN = 0 (default)
 
-            start = sample['voxels'][0].numpy()
-            end   = sample['voxels'][1].numpy()
+            tp = int((label == 1).sum())
+            fp = int((label == 2).sum())
+            fn = int((label == 3).sum())
+            tn = int((label == 0).sum())
+            iou      = tp / (tp + fp + fn + 1e-6)
+            prec     = tp / (tp + fp + 1e-6)
+            rec      = tp / (tp + fn + 1e-6)
 
-            mid = pred_vol.shape[0] // 2
+            # ── save NIfTI files ──────────────────────────────────────────────
+            base = os.path.join(epoch_dir, f'sample_{k:02d}')
+            _save_nii(label.astype(np.float32), base + '_labels.nii.gz')
+            _save_nii(pred_prob,                base + '_pred.nii.gz')
+            _save_nii(gt.astype(np.float32),    base + '_gt.nii.gz')
 
-            iou = compute_iou(
-                torch.from_numpy(pred_vol).unsqueeze(0).unsqueeze(0),
-                torch.from_numpy(gt_vol).unsqueeze(0).unsqueeze(0))
+            summary_lines.append(
+                f"{k:>6}  {iou:>6.4f}  {tp:>8}  {fp:>8}  {fn:>8}  {tn:>10}  "
+                f"{prec:>6.4f}  {rec:>6.4f}"
+            )
 
-            sl = np.s_[mid, :, :]   # XY middle slice
-            axes[row, 0].imshow(start[sl],    cmap='Blues',  origin='lower', vmin=0, vmax=1)
-            axes[row, 0].set_title('Start')
-            axes[row, 1].imshow(end[sl],      cmap='Greens', origin='lower', vmin=0, vmax=1)
-            axes[row, 1].set_title('End')
-            axes[row, 2].imshow(gt_vol[sl],   cmap='Reds',   origin='lower', vmin=0, vmax=1)
-            axes[row, 2].set_title('GT Swept (full)')
-            axes[row, 3].imshow(pred_vol[sl], cmap='hot',    origin='lower', vmin=0, vmax=1)
-            axes[row, 3].set_title(f'Pred Full (IoU={iou:.3f})')
-
-            # Overlay: GT=red, Pred=yellow, overlap=orange
-            overlay = np.zeros((*pred_vol[sl].shape, 3))
-            overlay[..., 0] = np.maximum(gt_vol[sl], (pred_vol[sl] > 0.5).astype(float))
-            overlay[..., 1] = (pred_vol[sl] > 0.5).astype(float) * 0.7
-            axes[row, 4].imshow(overlay, origin='lower')
-            axes[row, 4].set_title('Overlay (GT=red, pred=orange)')
-
-            for ax in axes[row]:
-                ax.axis('off')
-
-    plt.suptitle(f'Epoch {epoch}  –  validation samples (XY middle slice, full swept)', fontsize=12)
-    plt.tight_layout()
-    plt.savefig(os.path.join(save_dir, f'epoch_{epoch:03d}.png'),
-                dpi=100, bbox_inches='tight')
-    plt.close()
+    summary_text = "\n".join(summary_lines) + "\n"
+    summary_path = os.path.join(epoch_dir, f'epoch_{epoch:03d}_summary.txt')
+    with open(summary_path, 'w') as f:
+        f.write(summary_text)
+    print(summary_text, end='')
 
 
 def plot_curves(history: dict, save_path: str):
@@ -1230,8 +1269,8 @@ def main():
             }, os.path.join(ckpt_dir, f'ckpt_ep{epoch:04d}.pth'))
 
         if args.vis_every > 0 and epoch % args.vis_every == 0:
-            visualize_epoch(model, val_ds, device, epoch, vis_dir, n_samples=4)
-            print(f"  ✓ slice-view saved → {vis_dir}/epoch_{epoch:03d}.png")
+            save_3d_diagnostics(model, val_ds, device, epoch, vis_dir, n_samples=4)
+            print(f"  ✓ 3-D diagnostics → {vis_dir}/epoch_{epoch:03d}/")
 
         plot_curves(history, os.path.join(args.save_dir, 'training_curves.png'))
         print()

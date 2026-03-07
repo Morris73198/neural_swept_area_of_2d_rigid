@@ -925,7 +925,11 @@ def validate(model, loader, criterion, device):
 #   epoch_NNN_summary.txt    – per-sample TP/FP/FN/TN counts, IoU, Prec, Rec
 # =============================================================================
 
-from skimage.measure import marching_cubes
+try:
+    from skimage.measure import marching_cubes
+    _HAVE_SKIMAGE = True
+except ImportError:
+    _HAVE_SKIMAGE = False
 
 
 # ── colour table: label_id → (name, R, G, B) ─────────────────────────────────
@@ -960,6 +964,11 @@ def _label_to_obj(label: np.ndarray, obj_path: str,
     step_size=2 halves the marching-cubes resolution for smaller files;
     set to 1 for full resolution.
     """
+    if not _HAVE_SKIMAGE:
+        raise ImportError(
+            "scikit-image is required for OBJ export.\n"
+            "Install it with:  pip install scikit-image")
+
     mtl_lines  = [f'mtllib {mtl_name}']
     v_offset   = 0                          # running vertex index base (1-indexed)
 
@@ -1003,6 +1012,11 @@ def save_3d_diagnostics(model, dataset, device, epoch: int,
     Open in Windows  : double-click the .obj file (3D Viewer)
     """
     model.eval()
+    if not _HAVE_SKIMAGE:
+        print("  [vis] skipped – scikit-image not installed "
+              "(pip install scikit-image)")
+        return
+
     epoch_dir = os.path.join(save_dir, f'epoch_{epoch:03d}')
     os.makedirs(epoch_dir, exist_ok=True)
 

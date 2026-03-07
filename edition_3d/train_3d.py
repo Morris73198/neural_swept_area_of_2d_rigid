@@ -757,27 +757,29 @@ def boundary_loss(pred: torch.Tensor, target: torch.Tensor,
 
 def lovász_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     """
-    ⭐ Binary Lovász-Softmax loss (Berman et al. CVPR 2018).
+    Binary Lovász-Softmax loss — probability form (Berman et al. CVPR 2018).
 
-    The tightest convex surrogate of the Jaccard index — directly optimises
-    the IoU metric we care about at test time.
+    Bug fix vs. previous version: uses errors = |t − p| instead of
+    the logit-hinge formula  1 − p·sign(t).
 
-    Unlike Dice/Tversky (smooth upper bounds), Lovász is derived from the
-    exact Jaccard via its Lovász extension. Near the 0.80 plateau where
-    Dice/Tversky gradients drift off-axis, Lovász remains precisely aligned.
+    The hinge form requires raw unbounded logits.  With sigmoid probabilities
+    p ∈ [0,1] it sets background errors = 1+p ≥ 1 (always dominant), while
+    foreground errors = 1−p ≤ 1.  That makes ALL voxels sort to the top
+    regardless of confidence, producing a dead-flat loss ≈ 1.04 throughout
+    training and wasted gradients.
 
-    Algorithm O(N log N) per sample:
-        error_i = 1 − p_i · sign(t_i)   (positive = mistake)
-        Sort errors descending → marginal Jaccard gradient per voxel
-        Loss = Σ relu(error_i) · lovász_grad_i
+    Correct probability form (Berman et al., Eq. 5):
+        error_i = |t_i − p_i|     ∈ [0, 1]
+        t=1 → error = 1−p   (miss penalty)
+        t=0 → error = p     (false-alarm penalty)
+    Sort descending → weight by marginal Jaccard gradient.
     """
     B = pred.shape[0]
     total = pred.new_zeros(1)
     for b in range(B):
         p = pred[b].reshape(-1)
         t = target[b].reshape(-1).float()
-        signs  = 2.0 * t - 1.0
-        errors = 1.0 - p * signs
+        errors = (t - p).abs()                      # |t − p| ∈ [0, 1]
         errors_sorted, perm = torch.sort(errors, descending=True)
         t_sorted = t[perm]
         gts   = t_sorted.sum()
@@ -786,7 +788,7 @@ def lovász_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         jac   = 1.0 - inter / union.clamp(min=1e-6)
         if jac.numel() > 1:
             jac[1:] = jac[1:] - jac[:-1]
-        total = total + (F.relu(errors_sorted) * jac.detach()).sum()
+        total = total + torch.dot(errors_sorted, jac.detach())
     return total / B
 
 

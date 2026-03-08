@@ -488,6 +488,54 @@ def film_apply(x: torch.Tensor,
     return (1.0 + gamma[:, :, None, None, None]) * x + beta[:, :, None, None, None]
 
 
+class BoundaryDecoder(nn.Module):
+    """Lightweight boundary detection head sharing decoder features d2 and d1.
+
+    Design
+    ------
+    Input : d2 [B, ch_d2, V/2, …]  and  d1 [B, ch_d1, V, …]
+    Steps :
+      1. Upsample d2 to V, concatenate with d1  →  [B, ch_d2+ch_d1, V, …]
+      2. Two 3×3×3 Conv-IN-GELU layers → boundary feature map  (mid channels)
+      3. pred_head  : 1×1 conv → sigmoid  → boundary probability [B,1,V,V,V]
+      4. gate_proj  : 1×1 conv → sigmoid  → spatial gate        [B,ch_d1,V,V,V]
+
+    Usage in UNet3D.forward()
+    -------------------------
+      bnd_pred, bnd_gate = self.bnd_decoder(d2, d1)
+      d1_gated = d1 * (1.0 + bnd_gate)   # amplify boundary-region features
+      pred = sigmoid(out_conv(d1_gated))  # main head sees sharpened boundary
+
+    gate_proj is zero-initialised → identity at epoch-0 (d1_gated = d1·1 = d1).
+    The boundary branch activates gradually, safely decoupled from early training.
+    """
+    def __init__(self, ch_d2: int, ch_d1: int):
+        super().__init__()
+        mid = ch_d1
+        self.refine = nn.Sequential(
+            nn.Conv3d(ch_d2 + ch_d1, mid, 3, padding=1, bias=False),
+            nn.InstanceNorm3d(mid),
+            nn.GELU(),
+            nn.Conv3d(mid, mid, 3, padding=1, bias=False),
+            nn.InstanceNorm3d(mid),
+            nn.GELU(),
+        )
+        # gate: zero-init → no effect at start; learns to emphasise boundaries
+        self.gate_proj = nn.Conv3d(mid, ch_d1, 1, bias=True)
+        nn.init.zeros_(self.gate_proj.weight)
+        nn.init.zeros_(self.gate_proj.bias)
+        # boundary prediction head
+        self.pred_head = nn.Conv3d(mid, 1, 1)
+
+    def forward(self, d2: torch.Tensor, d1: torch.Tensor):
+        d2_up = F.interpolate(d2, size=d1.shape[2:],
+                              mode='trilinear', align_corners=False)
+        feat     = self.refine(torch.cat([d2_up, d1], dim=1))
+        gate     = torch.sigmoid(self.gate_proj(feat))        # [B,ch_d1,V,V,V]
+        bnd_pred = torch.sigmoid(self.pred_head(feat))        # [B,1,    V,V,V]
+        return bnd_pred, gate
+
+
 class UNet3D(nn.Module):
     """
     3D Residual U-Net with Dual Motion Fusion + FiLM + Attention Gates
@@ -585,6 +633,11 @@ class UNet3D(nn.Module):
         # ── Output head ───────────────────────────────────────────────────────
         self.out_conv = nn.Conv3d(b, 1, kernel_size=1)
 
+        # ── ⭐ Boundary Decoder head ───────────────────────────────────────────
+        # Shares d2 + d1 features; predicts boundary shell probability and
+        # produces a spatial gate that emphasises boundary regions in d1.
+        self.bnd_decoder = BoundaryDecoder(ch_d2=b * 2, ch_d1=b)
+
         # ── ⭐ Deep Supervision auxiliary heads (NEW, training only) ──────────
         if self.deep_sup:
             # aux3: dec3 output → prediction at V/4 resolution
@@ -652,13 +705,22 @@ class UNet3D(nn.Module):
         d1 = d1 + self.hr_proj1(hr1)   # ← inject V full-res boundary features
         d1 = film_apply(d1, *film[4])
 
-        pred = torch.sigmoid(self.out_conv(d1))   # [B, 1, V, V, V]
+        # ⭐ Boundary Decoder: predict boundary shell + gate d1
+        # gate_proj is zero-initialised → (1 + 0) = identity at epoch 0.
+        # Gradually learns to amplify features near swept-volume surface.
+        bnd_pred, bnd_gate = self.bnd_decoder(d2, d1)   # both [B,*,V,V,V]
+        d1_gated = d1 * (1.0 + bnd_gate)                # boundary-emphasised
 
-        # ⭐ Deep supervision: return aux heads during training
-        if self.deep_sup and self.training:
-            aux3 = torch.sigmoid(self.aux3(d3))   # [B, 1, V/4, V/4, V/4]
-            aux2 = torch.sigmoid(self.aux2(d2))   # [B, 1, V/2, V/2, V/2]
-            return pred, aux3, aux2
+        pred = torch.sigmoid(self.out_conv(d1_gated))   # [B, 1, V, V, V]
+
+        # Return format during training always includes bnd_pred for supervision.
+        # Eval mode returns only pred to keep inference simple.
+        if self.training:
+            if self.deep_sup:
+                aux3 = torch.sigmoid(self.aux3(d3))   # [B, 1, V/4, V/4, V/4]
+                aux2 = torch.sigmoid(self.aux2(d2))   # [B, 1, V/2, V/2, V/2]
+                return pred, aux3, aux2, bnd_pred
+            return pred, bnd_pred
 
         return pred
 
@@ -755,6 +817,19 @@ def boundary_loss(pred: torch.Tensor, target: torch.Tensor,
     return (bce * weight).mean()
 
 
+def compute_boundary_gt(target: torch.Tensor, kernel_size: int = 3) -> torch.Tensor:
+    """Return a binary boundary-shell mask from a binary volume (no grad).
+
+    boundary = dilate(target) − erode(target)   (1-voxel surface shell)
+    Used to supervise the BoundaryDecoder head independently of the main loss.
+    """
+    pad = kernel_size // 2
+    with torch.no_grad():
+        dilated  = F.max_pool3d(target,             kernel_size, stride=1, padding=pad)
+        eroded   = 1.0 - F.max_pool3d(1.0 - target, kernel_size, stride=1, padding=pad)
+        return (dilated - eroded).clamp(0.0, 1.0)
+
+
 def lovász_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     """
     Binary Lovász-Softmax loss — probability form (Berman et al. CVPR 2018).
@@ -837,52 +912,65 @@ def compute_iou(pred: torch.Tensor, target: torch.Tensor,
 #  Training / validation loops
 # =============================================================================
 
-def train_epoch(model, loader, criterion, optimizer, device, scaler=None):
+def train_epoch(model, loader, criterion, optimizer, device,
+                scaler=None, bnd_head_w: float = 0.4):
     model.train()
-    total_main_loss = total_aux_loss = total_iou = 0.0
+    total_main_loss = total_aux_loss = total_bnd_loss = total_iou = 0.0
 
     for batch in tqdm(loader, desc='  Train', leave=False):
         voxels = batch['voxels'].to(device)
         motion = batch['motion'].to(device)
-        target = batch['target'].to(device)  # residual target
-        union  = batch['union'].to(device)   # union(start, end)
+        target = batch['target'].to(device)   # residual target
+        union  = batch['union'].to(device)    # union(start, end)
+
+        # Boundary GT for BoundaryDecoder supervision (no grad, cheap)
+        bnd_gt = compute_boundary_gt(target)   # [B,1,V,V,V]  surface shell
 
         optimizer.zero_grad()
 
         def _compute_loss(result):
-            if isinstance(result, tuple):
-                pred_residual, aux3, aux2 = result
-                t3 = F.adaptive_avg_pool3d(target, aux3.shape[2:])
-                t2 = F.adaptive_avg_pool3d(target, aux2.shape[2:])
-                main = criterion(pred_residual, target)
+            """Unpack forward output; compute main + aux-deep-sup + boundary losses."""
+            if len(result) == 4:                        # deep_sup=True
+                pred_res, aux3, aux2, bnd_pred = result
+                t3   = F.adaptive_avg_pool3d(target, aux3.shape[2:])
+                t2   = F.adaptive_avg_pool3d(target, aux2.shape[2:])
+                main = criterion(pred_res, target)
                 aux  = 0.15 * criterion(aux3, t3) + 0.05 * criterion(aux2, t2)
-                return pred_residual, main, aux
-            else:
-                main = criterion(result, target)
-                return result, main, torch.zeros(1, device=device)
+            else:                                       # deep_sup=False
+                pred_res, bnd_pred = result
+                main = criterion(pred_res, target)
+                aux  = pred_res.new_zeros(1)
+            # Boundary head: focal loss on 1-voxel surface shell
+            bnd  = focal_loss(bnd_pred, bnd_gt, gamma=2.0)
+            return pred_res, main, aux, bnd
 
-        if scaler is not None:                    # mixed-precision
+        if scaler is not None:                          # AMP path
             with torch.cuda.amp.autocast():
-                pred_residual, main_loss, aux_loss = _compute_loss(model(voxels, motion))
-                loss = main_loss + aux_loss
+                pred_residual, main_loss, aux_loss, bnd_loss = \
+                    _compute_loss(model(voxels, motion))
+                loss = main_loss + aux_loss + bnd_head_w * bnd_loss
             scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
         else:
-            pred_residual, main_loss, aux_loss = _compute_loss(model(voxels, motion))
-            loss = main_loss + aux_loss
+            pred_residual, main_loss, aux_loss, bnd_loss = \
+                _compute_loss(model(voxels, motion))
+            loss = main_loss + aux_loss + bnd_head_w * bnd_loss
             loss.backward()
             optimizer.step()
 
         # IoU on FULL swept volume (residual + union reconstruction)
-        pred_full = torch.max(pred_residual.detach(), union)
+        pred_full   = torch.max(pred_residual.detach(), union)
         full_target = torch.clamp(target + union, 0.0, 1.0)
         total_main_loss += main_loss.item()
-        total_aux_loss  += aux_loss.item() if isinstance(aux_loss, torch.Tensor) else aux_loss
+        total_aux_loss  += aux_loss.item() if isinstance(aux_loss, torch.Tensor) \
+                           else float(aux_loss)
+        total_bnd_loss  += bnd_loss.item()
         total_iou       += compute_iou(pred_full, full_target)
 
     n = len(loader)
-    return total_main_loss / n, total_aux_loss / n, total_iou / n
+    return (total_main_loss / n, total_aux_loss / n,
+            total_bnd_loss / n, total_iou / n)
 
 
 @torch.no_grad()
@@ -1080,14 +1168,6 @@ def save_3d_diagnostics(model, dataset, device, epoch: int,
     print(summary_text, end='')
 
 
-
-    summary_text = "\n".join(summary_lines) + "\n"
-    summary_path = os.path.join(epoch_dir, f'epoch_{epoch:03d}_summary.txt')
-    with open(summary_path, 'w') as f:
-        f.write(summary_text)
-    print(summary_text, end='')
-
-
 def plot_curves(history: dict, save_path: str):
     """Plot and save loss / IoU training curves."""
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
@@ -1133,6 +1213,10 @@ def parse_args():
                         'Keep small (0.1-0.2): Focal+Tversky already handle boundaries.')
     p.add_argument('--tv_beta',     type=float, default=0.7,
                    help='Tversky FN weight (kept for compat; Lovász is now primary)')
+    p.add_argument('--bnd_head_w',  type=float, default=0.4,
+                   help='Weight for BoundaryDecoder supervision loss (default 0.4). '
+                        'Set 0 to disable boundary head training (head still exists '
+                        'and gates d1, but receives no dedicated loss).')
     p.add_argument('--cosine_lr',   action='store_true',
                    help='Use CosineAnnealingLR instead of ReduceLROnPlateau. '
                         'Recommended: avoids premature LR collapse. '
@@ -1196,6 +1280,7 @@ def main():
     print(f"  LR            : {args.lr}")
     print(f"  Loss          : Lovász + {args.alpha}·Focal"
           + (f" + {args.boundary_w}·Boundary" if args.boundary_w > 0 else ""))
+    print(f"  Boundary head : {args.bnd_head_w}·FocalBnd  (BoundaryDecoder gate on d1)")
     print(f"  LR schedule   : {'CosineAnnealing' if args.cosine_lr else 'ReduceLROnPlateau'}")
     print(f"  Deep sup      : {deep_sup}")
     print(f"  Attention gates: True")
@@ -1286,10 +1371,11 @@ def main():
     for epoch in range(start_epoch, args.epochs + 1):
         print(f"Epoch {epoch}/{args.epochs}")
 
-        train_loss, train_aux_loss, train_iou = train_epoch(
-            model, train_loader, criterion, optimizer, device, scaler)
-        val_loss,   val_iou   = validate(
-            model, val_loader,   criterion, device)
+        train_loss, train_aux_loss, train_bnd_loss, train_iou = train_epoch(
+            model, train_loader, criterion, optimizer, device, scaler,
+            bnd_head_w=args.bnd_head_w)
+        val_loss, val_iou = validate(
+            model, val_loader, criterion, device)
 
         history['train_loss'].append(train_loss)
         history['train_iou'].append(train_iou)
@@ -1306,8 +1392,10 @@ def main():
 
         # train_loss = main head only (comparable with val_loss)
         # train_aux_loss = deep supervision auxiliary heads (training signal only)
+        # train_bnd_loss = boundary decoder head loss (boundary shell supervision)
         aux_tag = f'  aux={train_aux_loss:.4f}' if train_aux_loss > 0 else ''
-        print(f"  loss  train={train_loss:.4f}  val={val_loss:.4f}{aux_tag}")
+        bnd_tag = f'  bnd={train_bnd_loss:.4f}'
+        print(f"  loss  train={train_loss:.4f}  val={val_loss:.4f}{aux_tag}{bnd_tag}")
         print(f"  IoU   train={train_iou:.4f}  val={val_iou:.4f}")
         print(f"  lr={old_lr:.2e}{lr_tag}")
 

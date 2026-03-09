@@ -803,6 +803,433 @@ class UNet3D(nn.Module):
 
 
 # =============================================================================
+#  ⭐ Direction-3: Swin UNETR (Transformer encoder)
+# =============================================================================
+
+# ── Stochastic depth (DropPath) ───────────────────────────────────────────────
+
+def _drop_path(x: torch.Tensor, drop_prob: float, training: bool) -> torch.Tensor:
+    if drop_prob == 0.0 or not training:
+        return x
+    keep = 1.0 - drop_prob
+    mask = x.new_empty(x.shape[0], *([1] * (x.ndim - 1))).bernoulli_(keep).div_(keep)
+    return x * mask
+
+
+class DropPath(nn.Module):
+    def __init__(self, p: float = 0.0):
+        super().__init__()
+        self.p = p
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return _drop_path(x, self.p, self.training)
+
+
+# ── Window partition / reverse ────────────────────────────────────────────────
+
+def _win_part(x: torch.Tensor, ws: int) -> torch.Tensor:
+    """[B,D,H,W,C] → [nW·B, ws,ws,ws, C]  (non-overlapping local windows)."""
+    B, D, H, W, C = x.shape
+    x = x.view(B, D // ws, ws, H // ws, ws, W // ws, ws, C)
+    return x.permute(0, 1, 3, 5, 2, 4, 6, 7).contiguous().view(-1, ws, ws, ws, C)
+
+
+def _win_rev(wins: torch.Tensor, ws: int, D: int, H: int, W: int) -> torch.Tensor:
+    """Reverse of _win_part → [B, D, H, W, C]."""
+    B = wins.shape[0] // (D // ws * H // ws * W // ws)
+    x = wins.view(B, D // ws, H // ws, W // ws, ws, ws, ws, -1)
+    return x.permute(0, 1, 4, 2, 5, 3, 6, 7).contiguous().view(B, D, H, W, -1)
+
+
+# ── Window Self-Attention with 3-D relative-position bias ────────────────────
+
+class WindowAttn3D(nn.Module):
+    """Multi-head window self-attention + 3-D relative-position bias.
+
+    Each query token attends only to keys inside the same local window.
+    The relative-position bias encodes the spatial relationship between
+    every pair of tokens (no absolute positional encoding needed).
+    """
+
+    def __init__(self, dim: int, ws: int, num_heads: int):
+        super().__init__()
+        self.ws = ws
+        self.nh = num_heads
+        self.scale = (dim // num_heads) ** -0.5
+
+        # Relative-position bias table: (2ws-1)^3 entries × num_heads
+        sz = 2 * ws - 1
+        self.rpb = nn.Parameter(torch.zeros(sz ** 3, num_heads))
+        nn.init.trunc_normal_(self.rpb, std=0.02)
+
+        # Pre-compute index lookup: ws^3 × ws^3  (each entry → row in rpb)
+        c = torch.arange(ws)
+        g = torch.stack(torch.meshgrid(c, c, c, indexing='ij'))  # [3, ws, ws, ws]
+        flat = g.flatten(1)                                       # [3, N]
+        rel  = (flat[:, :, None] - flat[:, None, :]).permute(1, 2, 0)  # [N, N, 3]
+        rel  = rel + (ws - 1)
+        rel[..., 0] *= sz * sz
+        rel[..., 1] *= sz
+        self.register_buffer('rpb_idx', rel.sum(-1))              # [N, N]
+
+        self.qkv  = nn.Linear(dim, dim * 3, bias=True)
+        self.proj = nn.Linear(dim, dim)
+
+    def forward(self, x: torch.Tensor, mask=None) -> torch.Tensor:
+        """x: [nW·B, N, C];  mask: [nW, N, N] or None."""
+        B_, N, C = x.shape
+        q, k, v = (self.qkv(x).reshape(B_, N, 3, self.nh, C // self.nh)
+                   .permute(2, 0, 3, 1, 4).unbind(0))
+        attn = (q * self.scale) @ k.transpose(-2, -1)
+        bias = self.rpb[self.rpb_idx.view(-1)].view(N, N, self.nh).permute(2, 0, 1)
+        attn = attn + bias.unsqueeze(0)
+        if mask is not None:
+            nW   = mask.shape[0]
+            attn = attn.view(B_ // nW, nW, self.nh, N, N) + mask[:, None]
+            attn = attn.view(-1, self.nh, N, N)
+        attn = F.softmax(attn, dim=-1)
+        return self.proj((attn @ v).transpose(1, 2).reshape(B_, N, C))
+
+
+# ── Swin Transformer Block ────────────────────────────────────────────────────
+
+class SwinBlock3D(nn.Module):
+    """Pre-norm Swin-Transformer block.
+
+    Alternates W-MSA (shift=False) and SW-MSA (shift=True):
+      • W-MSA : each token attends within its own window  → local context
+      • SW-MSA: windows shifted by ws//2 in all 3 axes   → cross-window context
+    The cyclic-shift attention mask prevents information leakage across
+    spatially non-adjacent regions after the shift.
+    """
+
+    def __init__(self, dim: int, num_heads: int, ws: int = 4,
+                 shift: bool = False, mlp_ratio: float = 4.0,
+                 drop_path: float = 0.0):
+        super().__init__()
+        self.ws = ws
+        self.ss = ws // 2 if shift else 0
+        self.norm1 = nn.LayerNorm(dim)
+        self.attn  = WindowAttn3D(dim, ws, num_heads)
+        self.norm2 = nn.LayerNorm(dim)
+        hd = int(dim * mlp_ratio)
+        self.ffn = nn.Sequential(nn.Linear(dim, hd), nn.GELU(), nn.Linear(hd, dim))
+        self.dp  = DropPath(drop_path) if drop_path > 0 else nn.Identity()
+        self._mask_cache: dict = {}
+
+    def _get_mask(self, D: int, H: int, W: int, device) -> torch.Tensor:
+        key = (D, H, W)
+        if key not in self._mask_cache:
+            ss, ws = self.ss, self.ws
+            img = torch.zeros(1, D, H, W, 1, device=device)
+            cnt = 0
+            for ds in (slice(0, -ws), slice(-ws, -ss), slice(-ss, None)):
+                for hs in (slice(0, -ws), slice(-ws, -ss), slice(-ss, None)):
+                    for ws_ in (slice(0, -ws), slice(-ws, -ss), slice(-ss, None)):
+                        img[:, ds, hs, ws_, :] = cnt
+                        cnt += 1
+            mw   = _win_part(img, ws).view(-1, ws ** 3)
+            diff = mw.unsqueeze(1) - mw.unsqueeze(2)
+            self._mask_cache[key] = (diff.masked_fill(diff != 0, -100.0)
+                                         .masked_fill(diff == 0,    0.0))
+        return self._mask_cache[key].to(device)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """x: [B, D, H, W, C]"""
+        B, D, H, W, C = x.shape
+        ws, ss = self.ws, self.ss
+        short = x                    # residual: original (unpadded) x
+        # Pad spatial dims to multiples of ws
+        pd = (ws - D % ws) % ws
+        ph = (ws - H % ws) % ws
+        pw = (ws - W % ws) % ws
+        if pd or ph or pw:
+            x = F.pad(x, (0, 0, 0, pw, 0, ph, 0, pd))
+        _, Dp, Hp, Wp, _ = x.shape
+
+        x = self.norm1(x)
+        if ss > 0:
+            x    = torch.roll(x, shifts=(-ss, -ss, -ss), dims=(1, 2, 3))
+            mask = self._get_mask(Dp, Hp, Wp, x.device)
+        else:
+            mask = None
+
+        wins = _win_part(x, ws).view(-1, ws ** 3, C)
+        wins = self.attn(wins, mask=mask)
+        x    = _win_rev(wins.view(-1, ws, ws, ws, C), ws, Dp, Hp, Wp)
+        if ss > 0:
+            x = torch.roll(x, shifts=(ss, ss, ss), dims=(1, 2, 3))
+        if pd or ph or pw:
+            x = x[:, :D, :H, :W, :].contiguous()
+
+        x = short + self.dp(x)
+        x = x + self.dp(self.ffn(self.norm2(x)))
+        return x
+
+
+# ── Patch Merging (2× spatial downsampling) ───────────────────────────────────
+
+class PatchMerging3D(nn.Module):
+    """Gather 2³=8 neighbouring tokens, concat, project to 2C channels.
+
+    Equivalent to a learned 2× downsampling with 8× channel aggregation.
+    Replaces MaxPool3d in the Swin encoder path.
+    Output: [B, D/2, H/2, W/2, 2C].
+    """
+
+    def __init__(self, dim: int):
+        super().__init__()
+        self.norm = nn.LayerNorm(8 * dim)
+        self.proj = nn.Linear(8 * dim, 2 * dim, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        B, D, H, W, C = x.shape
+        if D % 2 or H % 2 or W % 2:
+            x = F.pad(x, (0, 0, 0, W % 2, 0, H % 2, 0, D % 2))
+        x = torch.cat([x[:, i::2, j::2, k::2, :]
+                       for i in range(2) for j in range(2) for k in range(2)], dim=-1)
+        return self.proj(self.norm(x))
+
+
+# ── Swin Stage ────────────────────────────────────────────────────────────────
+
+class SwinStage3D(nn.Module):
+    """Stack of alternating SwinBlock3D + optional PatchMerging at the end."""
+
+    def __init__(self, dim: int, depth: int, num_heads: int, ws: int = 4,
+                 downsample: bool = True, dpr: list = None):
+        super().__init__()
+        dpr = dpr or [0.0] * depth
+        self.blocks = nn.ModuleList([
+            SwinBlock3D(dim, num_heads, ws=ws, shift=(i % 2 == 1), drop_path=dpr[i])
+            for i in range(depth)
+        ])
+        self.down = PatchMerging3D(dim) if downsample else None
+
+    def forward(self, x: torch.Tensor):
+        """Returns (skip [B,D,H,W,C], next_x [B,D/2,H/2,W/2,2C or same])."""
+        for blk in self.blocks:
+            x = blk(x)
+        return x, (self.down(x) if self.down is not None else x)
+
+
+# ── Swin UNETR 3D ─────────────────────────────────────────────────────────────
+
+class SwinUNETR3D(nn.Module):
+    """
+    ⭐ Direction-3: Swin UNETR – Swin-Transformer encoder + CNN U-Net decoder.
+
+    Motivation
+    ----------
+    UNet3D uses local convolutions (RF ≤ ~9 voxels per block).
+    Global motion relationships (e.g. "this 270° rotation moves material to
+    the opposite side of the grid") require LONG-RANGE context that convolutions
+    cannot capture without many pooling stages.
+    Swin Transformer provides O(N) attention within local windows AND global
+    cross-window context via cyclic shifts – exactly what is needed to link
+    distant voxels that participate in the same swept trajectory.
+
+    Architecture
+    ------------
+    Encoder (Swin Transformer – replaces UNet3D enc2..enc4 + bottleneck):
+      enc1  (CNN, no downsampling) : [B, b,    V,    V,    V   ]  ← kept for full-res skip
+      Swin-0 (2 blocks, V/2 grid) : [B, b*2,  V/2,  V/2,  V/2 ]  ← skip e2
+      Swin-1 (2 blocks, V/4 grid) : [B, b*4,  V/4,  V/4,  V/4 ]  ← skip e3 (+ ASPP)
+      Swin-2 (6 blocks, V/8 grid) : [B, b*8,  V/8,  V/8,  V/8 ]  ← skip e4
+      Swin-bn(2 blocks, V/16 grid): [B, b*16, V/16, V/16, V/16]  ← bottleneck
+
+    Decoder (CNN – identical to UNet3D for a fair encoder-only comparison):
+      Up3D + AttentionGate + ResBlock + FiLM  (same at every level)
+      HR Detail Path injected at d3/d2/d1 (same as UNet3D)
+      BoundaryDecoder on d2+d1 (same as UNet3D)
+      Deep supervision aux heads at d3/d2 (same as UNet3D, optional)
+
+    Args:
+        in_ch       : visual input channels (default 2: start + union)
+        base_ch     : channels at enc1/Swin-0 (default 32)
+        motion_dim  : DOF of motion vector (default 6)
+        window_size : Swin local window side (default 4 → 4³=64 tokens/window)
+        deep_sup    : auxiliary deep supervision heads (default True)
+    """
+
+    def __init__(self, in_ch: int = 2, base_ch: int = 32,
+                 motion_dim: int = 6, window_size: int = 4,
+                 deep_sup: bool = True):
+        super().__init__()
+        b  = base_ch
+        ws = window_size
+        self.motion_dim = motion_dim
+        self.deep_sup   = deep_sup
+        first_ch = in_ch + motion_dim   # 8 after early broadcast fusion
+
+        # ── enc1: plain CNN at full resolution (same as UNet3D) ───────────────
+        self.enc1 = ResBlock3D(first_ch, b)
+        self.pool = nn.MaxPool3d(2, 2)    # kept for potential future use
+
+        # ── Patch embed: enc1 → Swin-0 entry  (2× spatial downsample) ─────────
+        # Conv3d stride-2 + LayerNorm in channels-last
+        self.patch_embed = nn.Conv3d(b, b * 2, kernel_size=2, stride=2, bias=False)
+        self.patch_norm  = nn.LayerNorm(b * 2)
+
+        # ── Swin stages (depths 2-2-6-2, standard Swin-Tiny config) ───────────
+        total_dp = 2 + 2 + 6 + 2
+        dpr = torch.linspace(0, 0.10, total_dp).tolist()   # stochastic depth rates
+
+        def _nh(d: int) -> int:
+            return max(1, d // 32)    # one head per 32 channels
+
+        self.swin0  = SwinStage3D(b * 2,  depth=2, num_heads=_nh(b * 2),  ws=ws,
+                                  downsample=True,  dpr=dpr[0:2])
+        self.swin1  = SwinStage3D(b * 4,  depth=2, num_heads=_nh(b * 4),  ws=ws,
+                                  downsample=True,  dpr=dpr[2:4])
+        self.swin2  = SwinStage3D(b * 8,  depth=6, num_heads=_nh(b * 8),  ws=ws,
+                                  downsample=True,  dpr=dpr[4:10])
+        self.swin_bn = SwinStage3D(b * 16, depth=2, num_heads=_nh(b * 16), ws=ws,
+                                   downsample=False, dpr=dpr[10:12])
+        self.bn_norm = nn.LayerNorm(b * 16)   # final norm on bottleneck features
+
+        # ── ASPP on Swin-1 skip (same as UNet3D enc3 ASPP) ───────────────────
+        self.aspp = ASPP3D(b * 4, rates=(1, 2, 4))
+
+        # ── HR Detail Path (identical to UNet3D) ──────────────────────────────
+        hr_ch = max(b // 2, 8)
+        self.hr_ch = hr_ch
+        self.hr = HRDetailPath(first_ch, hr_ch)
+
+        def _zero_proj(ic, oc):
+            m = nn.Conv3d(ic, oc, 1, bias=True)
+            nn.init.zeros_(m.weight)
+            nn.init.zeros_(m.bias)
+            return m
+        self.hr_proj3 = _zero_proj(hr_ch, b * 4)
+        self.hr_proj2 = _zero_proj(hr_ch, b * 2)
+        self.hr_proj1 = _zero_proj(hr_ch, b)
+
+        # ── FiLM motion encoder (identical to UNet3D) ─────────────────────────
+        self.motion_enc = MotionEncoder(motion_dim, base_ch)
+        self.motion_enc._zero_init_heads()
+
+        # ── Attention Gates (identical channel sizes to UNet3D) ───────────────
+        self.att4 = AttentionGate3D(F_g=b * 16, F_l=b * 8,  F_int=b * 4)
+        self.att3 = AttentionGate3D(F_g=b * 8,  F_l=b * 4,  F_int=b * 2)
+        self.att2 = AttentionGate3D(F_g=b * 4,  F_l=b * 2,  F_int=b)
+        self.att1 = AttentionGate3D(F_g=b * 2,  F_l=b,      F_int=max(b // 2, 1))
+
+        # ── Learnable upsampling (identical to UNet3D) ────────────────────────
+        self.up_bn   = Up3D(b * 16)
+        self.up_dec4 = Up3D(b * 8)
+        self.up_dec3 = Up3D(b * 4)
+        self.up_dec2 = Up3D(b * 2)
+
+        # ── Decoder residual blocks (identical to UNet3D) ─────────────────────
+        self.dec4 = ResBlock3D(b * 16 + b * 8, b * 8,  dropout=0.05)
+        self.dec3 = ResBlock3D(b * 8  + b * 4, b * 4,  dropout=0.05)
+        self.dec2 = ResBlock3D(b * 4  + b * 2, b * 2,  dropout=0.05)
+        self.dec1 = ResBlock3D(b * 2  + b,     b,      dropout=0.05)
+
+        # ── Output head (identical to UNet3D) ─────────────────────────────────
+        self.out_conv = nn.Conv3d(b, 1, kernel_size=1)
+
+        # ── Boundary Decoder (identical to UNet3D) ────────────────────────────
+        self.bnd_decoder = BoundaryDecoder(ch_d2=b * 2, ch_d1=b)
+
+        # ── Deep Supervision auxiliary heads (identical to UNet3D) ────────────
+        if self.deep_sup:
+            self.aux3 = nn.Conv3d(b * 4, 1, 1)
+            self.aux2 = nn.Conv3d(b * 2, 1, 1)
+
+    # ── helpers ───────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _cl2cf(t: torch.Tensor) -> torch.Tensor:
+        """Channels-last [B,D,H,W,C] → channels-first [B,C,D,H,W]."""
+        return t.permute(0, 4, 1, 2, 3).contiguous()
+
+    # ── forward ───────────────────────────────────────────────────────────────
+
+    def forward(self, voxels: torch.Tensor, motion: torch.Tensor):
+        """
+        Args:
+            voxels : [B, 2, V, V, V]  – start + union voxel grids
+            motion : [B, 6]           – normalised 6DOF delta pose
+        Returns (training, deep_sup=True):
+            (pred, aux3, aux2, bnd_pred)
+        Returns (inference, or deep_sup=False):
+            pred : [B, 1, V, V, V]
+        """
+        B, _, V1, V2, V3 = voxels.shape
+
+        # ── Early broadcast motion fusion (same as UNet3D) ────────────────────
+        m_vol = motion.view(B, self.motion_dim, 1, 1, 1).expand(B, self.motion_dim, V1, V2, V3)
+        x = torch.cat([voxels, m_vol], dim=1)       # [B, 8, V, V, V]
+
+        film     = self.motion_enc(motion)           # 5 × (γ, β)
+        hr1, hr2, hr3 = self.hr(x)                  # HR detail features
+
+        # ── CNN enc1 (full resolution, same as UNet3D) ────────────────────────
+        e1 = self.enc1(x)                            # [B, b, V, V, V]
+
+        # ── Swin encoder ──────────────────────────────────────────────────────
+        # Patch embed: 2× downsample, then LayerNorm in channels-last format
+        xe = self.patch_embed(e1)                    # [B, b*2, V/2, V/2, V/2]
+        xe = self.patch_norm(                        # norm over C dim
+            xe.permute(0, 2, 3, 4, 1).contiguous()  # → [B, V/2, V/2, V/2, b*2]
+        )                                            # still [B, V/2, V/2, V/2, b*2]
+
+        # Stage 0 → enc2 equivalent
+        s0, xe = self.swin0(xe)                      # [B, V/2, ..., b*2], [B, V/4, ..., b*4]
+        e2 = self._cl2cf(s0)                         # [B, b*2, V/2, V/2, V/2]
+
+        # Stage 1 → enc3 equivalent
+        s1, xe = self.swin1(xe)                      # [B, V/4, ..., b*4], [B, V/8, ..., b*8]
+        e3 = self._cl2cf(s1)                         # [B, b*4, V/4, V/4, V/4]
+        e3 = self.aspp(e3)                           # ASPP enrichment (same as UNet3D)
+
+        # Stage 2 → enc4 equivalent
+        s2, xe = self.swin2(xe)                      # [B, V/8, ..., b*8], [B, V/16, ..., b*16]
+        e4 = self._cl2cf(s2)                         # [B, b*8, V/8, V/8, V/8]
+
+        # Bottleneck stage (no spatial downsample)
+        bn_feat, _ = self.swin_bn(xe)                # [B, V/16, V/16, V/16, b*16]
+        bn = self._cl2cf(self.bn_norm(bn_feat))      # [B, b*16, V/16, V/16, V/16]
+
+        # ── FiLM: bottleneck ──────────────────────────────────────────────────
+        bn = film_apply(bn, *film[0])
+
+        # ── Decoder (IDENTICAL to UNet3D) ─────────────────────────────────────
+        e4_att = self.att4(g=bn, x=e4)
+        d4 = self.dec4(torch.cat([self.up_bn(bn, e4), e4_att], dim=1))
+        d4 = film_apply(d4, *film[1])
+
+        e3_att = self.att3(g=d4, x=e3)
+        d3 = self.dec3(torch.cat([self.up_dec4(d4, e3), e3_att], dim=1))
+        d3 = d3 + self.hr_proj3(hr3)
+        d3 = film_apply(d3, *film[2])
+
+        e2_att = self.att2(g=d3, x=e2)
+        d2 = self.dec2(torch.cat([self.up_dec3(d3, e2), e2_att], dim=1))
+        d2 = d2 + self.hr_proj2(hr2)
+        d2 = film_apply(d2, *film[3])
+
+        e1_att = self.att1(g=d2, x=e1)
+        d1 = self.dec1(torch.cat([self.up_dec2(d2, e1), e1_att], dim=1))
+        d1 = d1 + self.hr_proj1(hr1)
+        d1 = film_apply(d1, *film[4])
+
+        # ── Boundary Decoder (same as UNet3D) ─────────────────────────────────
+        bnd_pred, bnd_gate = self.bnd_decoder(d2, d1)
+        d1_gated = d1 * (1.0 + bnd_gate)
+
+        pred = torch.sigmoid(self.out_conv(d1_gated))   # [B, 1, V, V, V]
+
+        if self.training:
+            if self.deep_sup:
+                return pred, torch.sigmoid(self.aux3(d3)), torch.sigmoid(self.aux2(d2)), bnd_pred
+            return pred, bnd_pred
+        return pred
+
+
+# =============================================================================
 #  Loss functions
 # =============================================================================
 
@@ -1287,6 +1714,16 @@ def parse_args():
     p.add_argument('--lr',          type=float, default=1e-3)
     p.add_argument('--base_ch',     type=int,   default=32,
                    help='First encoder output channels (16=light, 32=default)')
+    p.add_argument('--model_type',  type=str,   default='resunet',
+                   choices=['resunet', 'swin_unetr'],
+                   help='Encoder architecture: resunet (CNN) or swin_unetr (Transformer). '
+                        'swin_unetr replaces enc2-bottleneck with Swin-Tiny stages '
+                        '(window self-attention + cyclic shift); decoder stays identical.')
+    p.add_argument('--window_size', type=int,   default=4,
+                   help='Swin UNETR local attention window side length '
+                        '(default 4 → 4³=64 tokens/window). '
+                        'Must divide all spatial dims at each Swin stage. '
+                        'Only used when --model_type swin_unetr.')
     p.add_argument('--alpha',       type=float, default=0.5,
                    help='Focal weight in combined loss (0=pure Dice, 1=pure Focal)')
     p.add_argument('--boundary_w',  type=float, default=0.15,
@@ -1369,6 +1806,8 @@ def main():
     print(f"  EMA decay     : {args.ema_decay}  (val always on EMA weights)")
     print(f"  LR schedule   : {'CosineAnnealing' if args.cosine_lr else 'ReduceLROnPlateau'}")
     print(f"  Deep sup      : {deep_sup}")
+    print(f"  Model type    : {args.model_type}"
+          + (f"  window={args.window_size}³" if args.model_type == 'swin_unetr' else ""))
     print(f"  Attention gates: True")
     print(f"{'='*64}\n")
 
@@ -1397,8 +1836,15 @@ def main():
                               pin_memory=(device.type == 'cuda'))
 
     # ── model ─────────────────────────────────────────────────────────────────
-    model = UNet3D(in_ch=2, base_ch=args.base_ch, motion_dim=6,
-                   deep_sup=deep_sup).to(device)
+    if args.model_type == 'swin_unetr':
+        model = SwinUNETR3D(in_ch=2, base_ch=args.base_ch, motion_dim=6,
+                            window_size=args.window_size,
+                            deep_sup=deep_sup).to(device)
+        print(f"Architecture     : SwinUNETR3D  (window_size={args.window_size})")
+    else:
+        model = UNet3D(in_ch=2, base_ch=args.base_ch, motion_dim=6,
+                       deep_sup=deep_sup).to(device)
+        print(f"Architecture     : UNet3D (ResUNet + AttGate + HR + ASPP + BndDecoder)")
     total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"Model parameters : {total_params:,}")
 

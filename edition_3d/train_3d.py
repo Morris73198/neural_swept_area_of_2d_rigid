@@ -520,10 +520,11 @@ class BoundaryDecoder(nn.Module):
             nn.InstanceNorm3d(mid),
             nn.GELU(),
         )
-        # gate: zero-init → no effect at start; learns to emphasise boundaries
+        # gate: bias=-10 → sigmoid(-10)≈0.000045 → d1_gated≈d1 at init (true identity)
+        # weight=0 so gate=σ(bias) regardless of features; gradient flows to bias first.
         self.gate_proj = nn.Conv3d(mid, ch_d1, 1, bias=True)
         nn.init.zeros_(self.gate_proj.weight)
-        nn.init.zeros_(self.gate_proj.bias)
+        nn.init.constant_(self.gate_proj.bias, -10.0)   # sigmoid(-10)≈0 → identity
         # boundary prediction head
         self.pred_head = nn.Conv3d(mid, 1, 1)
 
@@ -1213,10 +1214,11 @@ def parse_args():
                         'Keep small (0.1-0.2): Focal+Tversky already handle boundaries.')
     p.add_argument('--tv_beta',     type=float, default=0.7,
                    help='Tversky FN weight (kept for compat; Lovász is now primary)')
-    p.add_argument('--bnd_head_w',  type=float, default=0.4,
-                   help='Weight for BoundaryDecoder supervision loss (default 0.4). '
-                        'Set 0 to disable boundary head training (head still exists '
-                        'and gates d1, but receives no dedicated loss).')
+    p.add_argument('--bnd_head_w',  type=float, default=5.0,
+                   help='Weight for BoundaryDecoder supervision loss (default 5.0). '
+                        'High weight needed: raw focal boundary loss ~0.007 vs main '
+                        'loss ~0.31, so 5.0× brings it to ~5%% of total gradient. '
+                        'Set 0 to disable boundary head training.')
     p.add_argument('--cosine_lr',   action='store_true',
                    help='Use CosineAnnealingLR instead of ReduceLROnPlateau. '
                         'Recommended: avoids premature LR collapse. '

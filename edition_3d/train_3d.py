@@ -1714,16 +1714,10 @@ def parse_args():
     p.add_argument('--lr',          type=float, default=1e-3)
     p.add_argument('--base_ch',     type=int,   default=32,
                    help='First encoder output channels (16=light, 32=default)')
-    p.add_argument('--model_type',  type=str,   default='resunet',
-                   choices=['resunet', 'swin_unetr'],
-                   help='Encoder architecture: resunet (CNN) or swin_unetr (Transformer). '
-                        'swin_unetr replaces enc2-bottleneck with Swin-Tiny stages '
-                        '(window self-attention + cyclic shift); decoder stays identical.')
     p.add_argument('--window_size', type=int,   default=4,
                    help='Swin UNETR local attention window side length '
                         '(default 4 → 4³=64 tokens/window). '
-                        'Must divide all spatial dims at each Swin stage. '
-                        'Only used when --model_type swin_unetr.')
+                        'Must divide all spatial dims at each Swin stage.')
     p.add_argument('--alpha',       type=float, default=0.5,
                    help='Focal weight in combined loss (0=pure Dice, 1=pure Focal)')
     p.add_argument('--boundary_w',  type=float, default=0.15,
@@ -1806,8 +1800,7 @@ def main():
     print(f"  EMA decay     : {args.ema_decay}  (val always on EMA weights)")
     print(f"  LR schedule   : {'CosineAnnealing' if args.cosine_lr else 'ReduceLROnPlateau'}")
     print(f"  Deep sup      : {deep_sup}")
-    print(f"  Model type    : {args.model_type}"
-          + (f"  window={args.window_size}³" if args.model_type == 'swin_unetr' else ""))
+    print(f"  Model         : SwinUNETR3D  window={args.window_size}³")
     print(f"  Attention gates: True")
     print(f"{'='*64}\n")
 
@@ -1836,15 +1829,10 @@ def main():
                               pin_memory=(device.type == 'cuda'))
 
     # ── model ─────────────────────────────────────────────────────────────────
-    if args.model_type == 'swin_unetr':
-        model = SwinUNETR3D(in_ch=2, base_ch=args.base_ch, motion_dim=6,
-                            window_size=args.window_size,
-                            deep_sup=deep_sup).to(device)
-        print(f"Architecture     : SwinUNETR3D  (window_size={args.window_size})")
-    else:
-        model = UNet3D(in_ch=2, base_ch=args.base_ch, motion_dim=6,
-                       deep_sup=deep_sup).to(device)
-        print(f"Architecture     : UNet3D (ResUNet + AttGate + HR + ASPP + BndDecoder)")
+    model = SwinUNETR3D(in_ch=2, base_ch=args.base_ch, motion_dim=6,
+                        window_size=args.window_size,
+                        deep_sup=deep_sup).to(device)
+    print(f"Architecture     : SwinUNETR3D  (window_size={args.window_size}³)")
     total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"Model parameters : {total_params:,}")
 

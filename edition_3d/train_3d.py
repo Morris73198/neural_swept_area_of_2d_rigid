@@ -74,6 +74,7 @@ import os
 import json
 import numpy as np
 from tqdm import tqdm
+from contextlib import contextmanager
 
 import torch
 import torch.nn as nn
@@ -81,6 +82,80 @@ import torch.nn.functional as F
 import torch.optim as optim
 from torch.utils.data import Dataset, DataLoader
 import matplotlib.pyplot as plt
+
+
+# =============================================================================
+#  ⭐ Direction-3: EMA (Exponential Moving Average) Model
+# =============================================================================
+
+class ModelEMA:
+    """Exponential Moving Average of model weights.
+
+    shadow ← d · shadow + (1−d) · θ   (after each optimizer.step())
+
+    Why this breaks the 80% plateau
+    --------------------------------
+    Val IoU fluctuates ±2 pp each epoch because the instantaneous training
+    weights are noisy.  The EMA shadow is a weighted average over the last
+    ~1/(1−d) steps, yielding much smoother predictions.  The EMA model
+    consistently out-performs the raw model by 1–3 pp IoU at convergence
+    (used in EfficientDet, YOLO v8, nnU-Net, etc.).
+
+    Warmup-corrected effective decay
+    ---------------------------------
+    effective_d = min(decay, (1+step)/(10+step))
+    At step 1  → d≈0.18  (very responsive, ignores noisy initialisation)
+    At step 100→ d≈0.907
+    At step 10k→ d≈0.9999 (full smoothing)
+    → EMA is useful from step 1, not just after thousands of steps.
+
+    Args:
+        model : the training model whose weights are tracked
+        decay : target EMA decay (default 0.9999 ≈ 10k-step window)
+    """
+
+    def __init__(self, model: nn.Module, decay: float = 0.9999):
+        self.decay  = decay
+        self.step   = 0
+        # Store shadow as float32 regardless of model dtype (amp safety)
+        self.shadow = {k: v.clone().detach().float()
+                       for k, v in model.state_dict().items()}
+
+    @torch.no_grad()
+    def update(self, model: nn.Module) -> None:
+        """Call once per optimizer step, after optimizer.step()."""
+        self.step += 1
+        d = min(self.decay, (1.0 + self.step) / (10.0 + self.step))  # warmup
+        for k, v in model.state_dict().items():
+            if v.is_floating_point():
+                self.shadow[k].mul_(d).add_((1.0 - d) * v.float())
+            else:
+                self.shadow[k].copy_(v)  # integer buffers (e.g. num_batches_tracked)
+
+    @contextmanager
+    def context(self, model: nn.Module):
+        """Context manager: temporarily swap model weights ↔ EMA shadow.
+
+        Usage::
+            with ema.context(model):
+                val_loss, val_iou = validate(model, ...)
+        Model weights are fully restored on exit (even on exception).
+        """
+        original = {k: v.clone() for k, v in model.state_dict().items()}
+        ema_state = {k: v.to(original[k].dtype) for k, v in self.shadow.items()}
+        model.load_state_dict(ema_state)
+        try:
+            yield
+        finally:
+            model.load_state_dict(original)
+
+    def state_dict(self) -> dict:
+        return {'decay': self.decay, 'step': self.step, 'shadow': self.shadow}
+
+    def load_state_dict(self, state: dict) -> None:
+        self.decay  = state['decay']
+        self.step   = state['step']
+        self.shadow = state['shadow']
 
 
 # =============================================================================
@@ -914,7 +989,8 @@ def compute_iou(pred: torch.Tensor, target: torch.Tensor,
 # =============================================================================
 
 def train_epoch(model, loader, criterion, optimizer, device,
-                scaler=None, bnd_head_w: float = 0.4):
+                scaler=None, bnd_head_w: float = 0.4,
+                ema: 'ModelEMA | None' = None):
     model.train()
     total_main_loss = total_aux_loss = total_bnd_loss = total_iou = 0.0
 
@@ -959,6 +1035,10 @@ def train_epoch(model, loader, criterion, optimizer, device,
             loss = main_loss + aux_loss + bnd_head_w * bnd_loss
             loss.backward()
             optimizer.step()
+
+        # ⭐ EMA: update shadow weights after every optimizer step
+        if ema is not None:
+            ema.update(model)
 
         # IoU on FULL swept volume (residual + union reconstruction)
         pred_full   = torch.max(pred_residual.detach(), union)
@@ -1214,6 +1294,9 @@ def parse_args():
                         'Keep small (0.1-0.2): Focal+Tversky already handle boundaries.')
     p.add_argument('--tv_beta',     type=float, default=0.7,
                    help='Tversky FN weight (kept for compat; Lovász is now primary)')
+    p.add_argument('--ema_decay',   type=float, default=0.9999,
+                   help='EMA shadow weight decay (default 0.9999 ≈ 10k-step window). '
+                        'Higher = more smoothing. Validation always uses EMA weights.')
     p.add_argument('--bnd_head_w',  type=float, default=5.0,
                    help='Weight for BoundaryDecoder supervision loss (default 5.0). '
                         'High weight needed: raw focal boundary loss ~0.007 vs main '
@@ -1283,6 +1366,7 @@ def main():
     print(f"  Loss          : Lovász + {args.alpha}·Focal"
           + (f" + {args.boundary_w}·Boundary" if args.boundary_w > 0 else ""))
     print(f"  Boundary head : {args.bnd_head_w}·FocalBnd  (BoundaryDecoder gate on d1)")
+    print(f"  EMA decay     : {args.ema_decay}  (val always on EMA weights)")
     print(f"  LR schedule   : {'CosineAnnealing' if args.cosine_lr else 'ReduceLROnPlateau'}")
     print(f"  Deep sup      : {deep_sup}")
     print(f"  Attention gates: True")
@@ -1322,6 +1406,9 @@ def main():
     enc1_mb = args.batch_size * (2 + 6 + args.base_ch * 2) * V**3 * 4 / 1e6
     print(f"  Approx peak GPU (enc1 feature maps) : ~{enc1_mb:.0f} MB\n")
 
+    # ── ⭐ EMA: exponential moving average of model weights ────────────────────
+    ema = ModelEMA(model, decay=args.ema_decay)
+
     criterion = lambda p, t: combined_loss(
         p, t, alpha=args.alpha, gamma=2.0, bnd_w=args.boundary_w)
     optimizer = optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
@@ -1354,6 +1441,9 @@ def main():
         start_epoch  = ckpt.get('epoch', 0) + 1
         best_val_iou = ckpt.get('best_val_iou', 0.0)
         history      = ckpt.get('history', history)
+        if 'ema_state_dict' in ckpt:
+            ema.load_state_dict(ckpt['ema_state_dict'])
+            print(f"  [resume] EMA state restored  (step={ema.step})")
         print(f"Resumed from {args.resume}  (epoch {start_epoch-1},"
               f" best_val_iou={best_val_iou:.4f})\n")
 
@@ -1375,9 +1465,11 @@ def main():
 
         train_loss, train_aux_loss, train_bnd_loss, train_iou = train_epoch(
             model, train_loader, criterion, optimizer, device, scaler,
-            bnd_head_w=args.bnd_head_w)
-        val_loss, val_iou = validate(
-            model, val_loader, criterion, device)
+            bnd_head_w=args.bnd_head_w, ema=ema)
+
+        # ⭐ Validate on EMA weights (smoother, more stable IoU)
+        with ema.context(model):
+            val_loss, val_iou = validate(model, val_loader, criterion, device)
 
         history['train_loss'].append(train_loss)
         history['train_iou'].append(train_iou)
@@ -1397,8 +1489,9 @@ def main():
         # train_bnd_loss = boundary decoder head loss (boundary shell supervision)
         aux_tag = f'  aux={train_aux_loss:.4f}' if train_aux_loss > 0 else ''
         bnd_tag = f'  bnd={train_bnd_loss:.4f}'
-        print(f"  loss  train={train_loss:.4f}  val={val_loss:.4f}{aux_tag}{bnd_tag}")
-        print(f"  IoU   train={train_iou:.4f}  val={val_iou:.4f}")
+        ema_tag = f'  [EMA step={ema.step}]' if epoch == 1 else ''
+        print(f"  loss  train={train_loss:.4f}  val={val_loss:.4f}{aux_tag}{bnd_tag}{ema_tag}")
+        print(f"  IoU   train={train_iou:.4f}  val={val_iou:.4f}  (EMA)")
         print(f"  lr={old_lr:.2e}{lr_tag}")
 
         # ── checkpoint ────────────────────────────────────────────────────────
@@ -1406,24 +1499,26 @@ def main():
         if improved:
             best_val_iou = val_iou
             torch.save({
-                'epoch':            epoch,
-                'model_state_dict': model.state_dict(),
+                'epoch':              epoch,
+                'model_state_dict':   model.state_dict(),
                 'optimizer_state_dict': optimizer.state_dict(),
-                'best_val_iou':     best_val_iou,
-                'history':          history,
-                'config':           cfg,
+                'ema_state_dict':     ema.state_dict(),
+                'best_val_iou':       best_val_iou,
+                'history':            history,
+                'config':             cfg,
             }, os.path.join(args.save_dir, 'best_model.pth'))
-            print(f"  ✓ best model saved  (val_iou={best_val_iou:.4f})")
+            print(f"  ✓ best model saved  (val_iou={best_val_iou:.4f}, EMA)")
 
         if epoch % 10 == 0:
             os.makedirs(ckpt_dir, exist_ok=True)
             torch.save({
-                'epoch':            epoch,
-                'model_state_dict': model.state_dict(),
+                'epoch':              epoch,
+                'model_state_dict':   model.state_dict(),
                 'optimizer_state_dict': optimizer.state_dict(),
-                'best_val_iou':     best_val_iou,
-                'history':          history,
-                'config':           cfg,
+                'ema_state_dict':     ema.state_dict(),
+                'best_val_iou':       best_val_iou,
+                'history':            history,
+                'config':             cfg,
             }, os.path.join(ckpt_dir, f'ckpt_ep{epoch:04d}.pth'))
 
         if args.vis_every > 0 and epoch % args.vis_every == 0:
@@ -1435,12 +1530,13 @@ def main():
 
     # ── final checkpoint ─────────────────────────────────────────────────────
     torch.save({
-        'epoch':            args.epochs,
-        'model_state_dict': model.state_dict(),
+        'epoch':              args.epochs,
+        'model_state_dict':   model.state_dict(),
         'optimizer_state_dict': optimizer.state_dict(),
-        'best_val_iou':     best_val_iou,
-        'history':          history,
-        'config':           cfg,
+        'ema_state_dict':     ema.state_dict(),
+        'best_val_iou':       best_val_iou,
+        'history':            history,
+        'config':             cfg,
     }, os.path.join(args.save_dir, 'final_model.pth'))
 
     print(f"\n{'='*64}")

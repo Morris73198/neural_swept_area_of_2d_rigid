@@ -390,7 +390,7 @@ class MultiScaleConvGRUNet3D(nn.Module):
         d2 = self.dec2(torch.cat([self.up2(d3),  h2], dim=1))   # [B, 2b, V/2]
         d1 = self.dec1(torch.cat([self.up1(d2),  h1], dim=1))   # [B, b,  V  ]
 
-        return torch.sigmoid(self.out_conv(d1))                  # [B, 1, V, V, V]
+        return self.out_conv(d1)                                  # [B, 1, V, V, V] logits
 
 
 # =============================================================================
@@ -403,9 +403,10 @@ class FocalLoss3D(nn.Module):
         self.gamma = gamma
         self.alpha = alpha
 
-    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        bce  = F.binary_cross_entropy(pred, target, reduction='none')
-        p_t  = pred * target + (1 - pred) * (1 - target)
+    def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        # AMP-safe: use with_logits variant
+        bce = F.binary_cross_entropy_with_logits(logits, target, reduction='none')
+        p_t = torch.exp(-bce)   # = sigmoid(logits)*target + (1-sigmoid(logits))*(1-target)
         loss = self.alpha * (1 - p_t) ** self.gamma * bce
         return loss.mean()
 
@@ -415,8 +416,8 @@ class DiceLoss3D(nn.Module):
         super().__init__()
         self.smooth = smooth
 
-    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
-        p = pred.reshape(pred.shape[0], -1)
+    def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        p = torch.sigmoid(logits).reshape(logits.shape[0], -1)
         t = target.reshape(target.shape[0], -1)
         intersection = (p * t).sum(dim=1)
         dice = (2.0 * intersection + self.smooth) / (p.sum(dim=1) + t.sum(dim=1) + self.smooth)
@@ -448,7 +449,7 @@ def compute_iou_rnn(pred_residual: torch.Tensor,
     pred_full = max(pred_residual, union)
     target_full = full swept_voxel (computed outside from dataset)
     """
-    pred_full = torch.clamp(pred_residual + union, 0.0, 1.0)
+    pred_full = torch.clamp(torch.sigmoid(pred_residual) + union, 0.0, 1.0)
     pred_bin  = (pred_full  > threshold).float()
     tgt_bin   = (target_full > threshold).float()
 
@@ -470,7 +471,7 @@ def train_epoch(model, loader, optimizer, criterion, device, scaler):
         target   = batch['target'].to(device)         # [B, 1, V, V, V] residual
 
         optimizer.zero_grad()
-        with torch.cuda.amp.autocast(enabled=(scaler is not None)):
+        with torch.amp.autocast('cuda', enabled=(scaler is not None)):
             pred = model(step_vox)
             loss = criterion(pred, target)
 
@@ -665,7 +666,7 @@ def main():
     # ── AMP scaler ────────────────────────────────────────────────────────────
     scaler = None
     if not args.no_amp and device.type == 'cuda':
-        scaler = torch.cuda.amp.GradScaler()
+        scaler = torch.amp.GradScaler('cuda')
 
     # ── Resume ────────────────────────────────────────────────────────────────
     start_epoch = 0

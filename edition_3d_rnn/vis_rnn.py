@@ -224,123 +224,152 @@ def _surface_mask(vol: np.ndarray) -> np.ndarray:
     return v & ~interior
 
 
-def render_3d_view(pred_bin: np.ndarray,
-                   gt_bin:   np.ndarray,
+def _setup_ax(ax, V, BG, elev, azim, title):
+    """Apply common 3-D axes settings."""
+    ax.set_facecolor(BG)
+    ax.view_init(elev=elev, azim=azim)
+    ax.set_xlim(0, V); ax.set_ylim(0, V); ax.set_zlim(0, V)
+    try:
+        ax.set_box_aspect([1, 1, 1])
+    except AttributeError:
+        pass
+    ax.set_axis_off()
+    ax.xaxis.pane.set_visible(False)
+    ax.yaxis.pane.set_visible(False)
+    ax.zaxis.pane.set_visible(False)
+    ax.grid(False)
+    ax.set_title(title, color='white', fontsize=9, pad=3)
+
+
+def _draw_sphere(ax, V):
+    """Draw 3 great-circle rings for orientation reference."""
+    cx = cy = cz = V / 2.0
+    R = V * 0.62
+    t = np.linspace(0, 2 * np.pi, 120)
+    kw = dict(color='white', alpha=0.20, lw=0.7)
+    ax.plot(cx + R*np.cos(t), cy + R*np.sin(t), np.full_like(t, cz), **kw)
+    ax.plot(cx + R*np.cos(t), np.full_like(t, cy), cz + R*np.sin(t), **kw)
+    ax.plot(np.full_like(t, cx), cy + R*np.cos(t), cz + R*np.sin(t), **kw)
+
+
+def _voxel_colors(filled, face_rgba):
+    """Return (fc, ec) arrays for ax.voxels – ec is 40% darker."""
+    fc = np.zeros((*filled.shape, 4), dtype=np.float32)
+    fc[filled] = face_rgba
+    ec = fc.copy()
+    ec[..., :3] *= 0.40
+    ec[..., 3]   = np.where(filled, 0.55, 0.0).astype(np.float32)
+    return fc, ec
+
+
+def render_3d_view(pred_bin:  np.ndarray,
+                   gt_bin:    np.ndarray,
                    save_path: str,
-                   iou: float,
+                   iou:       float,
                    sample_idx: int,
-                   thresh: float = 0.5):
+                   start_bin: np.ndarray = None,
+                   end_bin:   np.ndarray = None,
+                   thresh:    float = 0.5):
     """
-    Render a 2×2 grid of perspective 3-D views showing TP/FP/FN coloured
-    voxels on a dark background, similar to the MeshLab screenshot.
+    Layout  (2 rows × 3 cols)
+    ─────────────────────────
+    col 0          col 1            col 2
+    ┌──────────┬──────────────┬──────────────┐
+    │  Start   │ Front-Right  │  Front-Left  │  row 0
+    ├──────────┼──────────────┼──────────────┤
+    │   End    │  Back-Right  │     Top      │  row 1
+    └──────────┴──────────────┴──────────────┘
 
-    TP = green   pred=1 & gt=1
-    FP = red     pred=1 & gt=0
-    FN = blue    pred=0 & gt=1
-    TN = hidden
-
-    Only surface voxels of TP are rendered (huge speedup for dense volumes).
-    All FP and FN voxels are rendered regardless of depth.
+    Start / End  cyan / orange (surface voxels only)
+    Combined     TP=green  FP=red  FN=blue
     """
     from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
+    import matplotlib.gridspec as gs_mod
 
+    BG = '#1b1b36'
     p  = pred_bin.astype(bool)
     g  = gt_bin.astype(bool)
     TP = p  &  g
     FP = p  & ~g
     FN = ~p &  g
+    V  = pred_bin.shape[0]
 
-    V = pred_bin.shape[0]
+    # Combined TP/FP/FN colour arrays
+    TP_vis  = _surface_mask(TP)
+    c_filled = TP_vis | FP | FN
+    c_fc = np.zeros((*pred_bin.shape, 4), dtype=np.float32)
+    c_fc[TP_vis] = (0.08, 0.78, 0.08, 1.0)
+    c_fc[FP]     = (0.88, 0.10, 0.10, 1.0)
+    c_fc[FN]     = (0.10, 0.18, 0.88, 1.0)
+    c_ec = c_fc.copy()
+    c_ec[..., :3] *= 0.40
+    c_ec[..., 3]   = np.where(c_filled, 0.55, 0.0).astype(np.float32)
 
-    # Surface TP only → drastically reduces face/patch count
-    TP_vis = _surface_mask(TP)
-    filled = TP_vis | FP | FN
-
-    # Per-voxel RGBA face colours
-    fc = np.zeros((*pred_bin.shape, 4), dtype=np.float32)
-    fc[TP_vis] = (0.08, 0.78, 0.08, 1.0)   # green
-    fc[FP]     = (0.88, 0.10, 0.10, 1.0)   # red
-    fc[FN]     = (0.10, 0.18, 0.88, 1.0)   # blue
-
-    # Edge colours: darker version of face
-    ec = fc.copy()
-    ec[..., :3] *= 0.40
-    ec[..., 3]   = np.where(filled, 0.55, 0.0).astype(np.float32)
-
-    BG = '#1b1b36'
-
-    views = [
-        ('Front-Right', 28,   40),
-        ('Front-Left',  28,  140),
-        ('Back-Right',  28,  -40),
-        ('Top',         82,   40),
-    ]
-
-    fig = plt.figure(figsize=(14, 14))
+    # Figure + gridspec
+    has_se = (start_bin is not None) and (end_bin is not None)
+    ncols  = 3 if has_se else 2
+    fig    = plt.figure(figsize=(7 * ncols, 14))
     fig.patch.set_facecolor(BG)
+    spec   = gs_mod.GridSpec(2, ncols, figure=fig,
+                             hspace=0.05, wspace=0.02,
+                             top=0.93, bottom=0.07,
+                             left=0.02, right=0.98)
 
-    # Three great circles for the wire sphere
-    cx = cy = cz = V / 2.0
-    R = V * 0.62
-    theta = np.linspace(0, 2 * np.pi, 120)
+    # ── Left column: Start / End ──────────────────────────────────────────────
+    if has_se:
+        for row, (vol_bin, color_rgba, label) in enumerate([
+            (start_bin.astype(bool), (0.00, 0.78, 0.85, 1.0), 'Start  (t=0)'),
+            (end_bin.astype(bool),   (0.95, 0.55, 0.05, 1.0), 'End    (t=T)'),
+        ]):
+            ax = fig.add_subplot(spec[row, 0], projection='3d')
+            sv = _surface_mask(vol_bin)
+            if sv.any():
+                fc, ec = _voxel_colors(sv, color_rgba)
+                ax.voxels(sv, facecolors=fc, edgecolors=ec, shade=True)
+            _draw_sphere(ax, V)
+            _setup_ax(ax, V, BG, elev=28, azim=40, title=label)
 
-    for i, (label, elev, azim) in enumerate(views):
-        ax = fig.add_subplot(2, 2, i + 1, projection='3d')
-        ax.set_facecolor(BG)
+        col_offset = 1   # combined views start at col 1
+    else:
+        col_offset = 0
 
-        ax.voxels(filled, facecolors=fc, edgecolors=ec, shade=True)
+    # ── Right block: 4 combined views ────────────────────────────────────────
+    combined_views = [
+        ('Front-Right',  28,   40),
+        ('Front-Left',   28,  140),
+        ('Back-Right',   28,  -40),
+        ('Top',          82,   40),
+    ]
+    for i, (label, elev, azim) in enumerate(combined_views):
+        row = i // 2
+        col = col_offset + (i % 2)
+        ax  = fig.add_subplot(spec[row, col], projection='3d')
+        ax.voxels(c_filled, facecolors=c_fc, edgecolors=c_ec, shade=True)
+        _draw_sphere(ax, V)
+        _setup_ax(ax, V, BG, elev=elev, azim=azim, title=label)
 
-        # Wire sphere: equator + 2 meridians
-        ax.plot(cx + R * np.cos(theta),
-                cy + R * np.sin(theta),
-                np.full_like(theta, cz),
-                color='white', alpha=0.20, lw=0.7, zorder=5)
-        ax.plot(cx + R * np.cos(theta),
-                np.full_like(theta, cy),
-                cz + R * np.sin(theta),
-                color='white', alpha=0.20, lw=0.7, zorder=5)
-        ax.plot(np.full_like(theta, cx),
-                cy + R * np.cos(theta),
-                cz + R * np.sin(theta),
-                color='white', alpha=0.20, lw=0.7, zorder=5)
-
-        ax.view_init(elev=elev, azim=azim)
-        ax.set_xlim(0, V)
-        ax.set_ylim(0, V)
-        ax.set_zlim(0, V)
-        try:
-            ax.set_box_aspect([1, 1, 1])
-        except AttributeError:
-            pass  # older matplotlib
-
-        # Hide axes / panes / grid
-        ax.set_axis_off()
-        ax.xaxis.pane.set_visible(False)
-        ax.yaxis.pane.set_visible(False)
-        ax.zaxis.pane.set_visible(False)
-        ax.grid(False)
-
-        ax.set_title(label, color='white', fontsize=9, pad=3)
-
-    # Voxel counts in legend
-    n_tp = int(TP.sum())
-    n_fp = int(FP.sum())
-    n_fn = int(FN.sum())
-    legend_els = [
+    # ── Legend ────────────────────────────────────────────────────────────────
+    n_tp = int(TP.sum()); n_fp = int(FP.sum()); n_fn = int(FN.sum())
+    legend_els = []
+    if has_se:
+        legend_els += [
+            Patch(facecolor=(0.00, 0.78, 0.85), label='Start'),
+            Patch(facecolor=(0.95, 0.55, 0.05), label='End'),
+        ]
+    legend_els += [
         Patch(facecolor=(0.08, 0.78, 0.08), label=f'TP  {n_tp:,}'),
         Patch(facecolor=(0.88, 0.10, 0.10), label=f'FP  {n_fp:,}'),
         Patch(facecolor=(0.10, 0.18, 0.88), label=f'FN  {n_fn:,}'),
     ]
-    fig.legend(handles=legend_els, fontsize=11, loc='lower center', ncol=3,
-               framealpha=0.35, labelcolor='white',
+    fig.legend(handles=legend_els, fontsize=10, loc='lower center',
+               ncol=len(legend_els), framealpha=0.35, labelcolor='white',
                facecolor='#2a2a52', edgecolor='#555588')
 
     fig.suptitle(
         f"Sample {sample_idx}  │  V={V}³  │  IoU = {iou:.4f}  │  "
         f"TP={n_tp:,}  FP={n_fp:,}  FN={n_fn:,}",
-        color='white', fontsize=10, y=0.975
+        color='white', fontsize=10
     )
-    plt.tight_layout(rect=[0, 0.055, 1, 0.965])
     plt.savefig(save_path, dpi=120, bbox_inches='tight',
                 facecolor=fig.get_facecolor())
     plt.close()
@@ -535,7 +564,10 @@ def main():
         render_3d_view(
             (pred_full > args.thresh), (swept_gt > args.thresh),
             save_path=os.path.join(args.out, f'{pfx}_3d.png'),
-            iou=iou, sample_idx=idx, thresh=args.thresh
+            iou=iou, sample_idx=idx,
+            start_bin=(step_voxels[0]  > args.thresh),
+            end_bin  =(step_voxels[-1] > args.thresh),
+            thresh=args.thresh,
         )
 
     # ── Summary ───────────────────────────────────────────────────────────────

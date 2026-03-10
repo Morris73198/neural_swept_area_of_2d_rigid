@@ -327,7 +327,7 @@ def render_3d_view(pred_bin:  np.ndarray,
                 fc, ec = _voxel_colors(sv, color_rgba)
                 ax.voxels(sv, facecolors=fc, edgecolors=ec, shade=True)
             _draw_sphere(ax, V)
-            _setup_ax(ax, V, BG, elev=28, azim=40, title=label)
+            _setup_ax(ax, V, BG, elev=82, azim=40, title=label)
 
         col_offset = 1   # combined views start at col 1
     else:

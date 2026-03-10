@@ -463,10 +463,12 @@ def compute_iou_rnn(pred_residual: torch.Tensor,
 #  Training Loop
 # =============================================================================
 
-def train_epoch(model, loader, optimizer, criterion, device, scaler):
+def train_epoch(model, loader, optimizer, criterion, device, scaler, epoch):
     model.train()
     total_loss = 0.0
-    for batch in loader:
+    pbar = tqdm(loader, desc=f"Epoch {epoch:>4} [train]", leave=False,
+                dynamic_ncols=True, unit='batch')
+    for batch in pbar:
         step_vox = batch['step_voxels'].to(device)   # [B, T, V, V, V]
         target   = batch['target'].to(device)         # [B, 1, V, V, V] residual
 
@@ -487,15 +489,18 @@ def train_epoch(model, loader, optimizer, criterion, device, scaler):
             optimizer.step()
 
         total_loss += loss.item()
+        pbar.set_postfix(loss=f"{loss.item():.4f}")
 
     return total_loss / len(loader)
 
 
 @torch.no_grad()
-def validate(model, loader, criterion, device):
+def validate(model, loader, criterion, device, epoch):
     model.eval()
     total_loss = total_iou = 0.0
-    for batch in loader:
+    pbar = tqdm(loader, desc=f"Epoch {epoch:>4} [val  ]", leave=False,
+                dynamic_ncols=True, unit='batch')
+    for batch in pbar:
         step_vox    = batch['step_voxels'].to(device)
         target      = batch['target'].to(device)
         union       = batch['union'].to(device)
@@ -509,6 +514,7 @@ def validate(model, loader, criterion, device):
 
         total_loss += loss.item()
         total_iou  += iou
+        pbar.set_postfix(iou=f"{iou:.4f}")
 
     n = len(loader)
     return total_loss / n, total_iou / n
@@ -689,15 +695,15 @@ def main():
 
     # ── Training loop ─────────────────────────────────────────────────────────
     for epoch in range(start_epoch, args.epochs):
-        train_loss = train_epoch(model, train_loader, optimizer, criterion, device, scaler)
+        train_loss = train_epoch(model, train_loader, optimizer, criterion, device, scaler, epoch+1)
         if ema: ema.update(model)
 
         # Validate with EMA weights if available
         if ema:
             with ema.context(model):
-                val_loss, val_iou = validate(model, val_loader, criterion, device)
+                val_loss, val_iou = validate(model, val_loader, criterion, device, epoch+1)
         else:
-            val_loss, val_iou = validate(model, val_loader, criterion, device)
+            val_loss, val_iou = validate(model, val_loader, criterion, device, epoch+1)
 
         scheduler.step(val_iou)
         lr = optimizer.param_groups[0]['lr']

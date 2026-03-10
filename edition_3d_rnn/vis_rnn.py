@@ -25,6 +25,11 @@ Loads a trained MultiScaleConvGRUNet3D checkpoint and produces:
          FP  red    (pred=1 & gt=0)
          FN  blue   (pred=0 & gt=1)
 
+  PNG  sample_XXXXXX_3d.png
+       2×2 perspective 3-D views (dark background)
+       Same TP/FP/FN colour coding, wire sphere for orientation
+       Views: Front-Right │ Front-Left │ Back-Right │ Top
+
 Usage
 ─────
   python vis_rnn.py                      # 8 random samples
@@ -200,6 +205,146 @@ def export_all_objs(out_dir: str, prefix: str,
     write_single_obj(gt_bin,   f'{out_dir}/{prefix}_gt.obj')
     write_single_obj(pred_bin, f'{out_dir}/{prefix}_pred.obj')
     write_combined_obj(pred_bin, gt_bin, f'{out_dir}/{prefix}_combined.obj')
+
+
+# =============================================================================
+#  3-D perspective rendering  (4 views, dark background, TP/FP/FN coloured)
+# =============================================================================
+
+def _surface_mask(vol: np.ndarray) -> np.ndarray:
+    """
+    Return bool mask of surface voxels (occupied but with ≥1 empty 6-neighbour).
+    Uses pure NumPy – no SciPy dependency.
+    """
+    v = vol.astype(bool)
+    pad = np.pad(v, 1, constant_values=False)
+    interior = (pad[:-2, 1:-1, 1:-1] & pad[2:,  1:-1, 1:-1] &
+                pad[1:-1, :-2, 1:-1] & pad[1:-1, 2:,  1:-1] &
+                pad[1:-1, 1:-1, :-2] & pad[1:-1, 1:-1, 2:])
+    return v & ~interior
+
+
+def render_3d_view(pred_bin: np.ndarray,
+                   gt_bin:   np.ndarray,
+                   save_path: str,
+                   iou: float,
+                   sample_idx: int,
+                   thresh: float = 0.5):
+    """
+    Render a 2×2 grid of perspective 3-D views showing TP/FP/FN coloured
+    voxels on a dark background, similar to the MeshLab screenshot.
+
+    TP = green   pred=1 & gt=1
+    FP = red     pred=1 & gt=0
+    FN = blue    pred=0 & gt=1
+    TN = hidden
+
+    Only surface voxels of TP are rendered (huge speedup for dense volumes).
+    All FP and FN voxels are rendered regardless of depth.
+    """
+    from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
+
+    p  = pred_bin.astype(bool)
+    g  = gt_bin.astype(bool)
+    TP = p  &  g
+    FP = p  & ~g
+    FN = ~p &  g
+
+    V = pred_bin.shape[0]
+
+    # Surface TP only → drastically reduces face/patch count
+    TP_vis = _surface_mask(TP)
+    filled = TP_vis | FP | FN
+
+    # Per-voxel RGBA face colours
+    fc = np.zeros((*pred_bin.shape, 4), dtype=np.float32)
+    fc[TP_vis] = (0.08, 0.78, 0.08, 1.0)   # green
+    fc[FP]     = (0.88, 0.10, 0.10, 1.0)   # red
+    fc[FN]     = (0.10, 0.18, 0.88, 1.0)   # blue
+
+    # Edge colours: darker version of face
+    ec = fc.copy()
+    ec[..., :3] *= 0.40
+    ec[..., 3]   = np.where(filled, 0.55, 0.0).astype(np.float32)
+
+    BG = '#1b1b36'
+
+    views = [
+        ('Front-Right', 28,   40),
+        ('Front-Left',  28,  140),
+        ('Back-Right',  28,  -40),
+        ('Top',         82,   40),
+    ]
+
+    fig = plt.figure(figsize=(14, 14))
+    fig.patch.set_facecolor(BG)
+
+    # Three great circles for the wire sphere
+    cx = cy = cz = V / 2.0
+    R = V * 0.62
+    theta = np.linspace(0, 2 * np.pi, 120)
+
+    for i, (label, elev, azim) in enumerate(views):
+        ax = fig.add_subplot(2, 2, i + 1, projection='3d')
+        ax.set_facecolor(BG)
+
+        ax.voxels(filled, facecolors=fc, edgecolors=ec, shade=True)
+
+        # Wire sphere: equator + 2 meridians
+        ax.plot(cx + R * np.cos(theta),
+                cy + R * np.sin(theta),
+                np.full_like(theta, cz),
+                color='white', alpha=0.20, lw=0.7, zorder=5)
+        ax.plot(cx + R * np.cos(theta),
+                np.full_like(theta, cy),
+                cz + R * np.sin(theta),
+                color='white', alpha=0.20, lw=0.7, zorder=5)
+        ax.plot(np.full_like(theta, cx),
+                cy + R * np.cos(theta),
+                cz + R * np.sin(theta),
+                color='white', alpha=0.20, lw=0.7, zorder=5)
+
+        ax.view_init(elev=elev, azim=azim)
+        ax.set_xlim(0, V)
+        ax.set_ylim(0, V)
+        ax.set_zlim(0, V)
+        try:
+            ax.set_box_aspect([1, 1, 1])
+        except AttributeError:
+            pass  # older matplotlib
+
+        # Hide axes / panes / grid
+        ax.set_axis_off()
+        ax.xaxis.pane.set_visible(False)
+        ax.yaxis.pane.set_visible(False)
+        ax.zaxis.pane.set_visible(False)
+        ax.grid(False)
+
+        ax.set_title(label, color='white', fontsize=9, pad=3)
+
+    # Voxel counts in legend
+    n_tp = int(TP.sum())
+    n_fp = int(FP.sum())
+    n_fn = int(FN.sum())
+    legend_els = [
+        Patch(facecolor=(0.08, 0.78, 0.08), label=f'TP  {n_tp:,}'),
+        Patch(facecolor=(0.88, 0.10, 0.10), label=f'FP  {n_fp:,}'),
+        Patch(facecolor=(0.10, 0.18, 0.88), label=f'FN  {n_fn:,}'),
+    ]
+    fig.legend(handles=legend_els, fontsize=11, loc='lower center', ncol=3,
+               framealpha=0.35, labelcolor='white',
+               facecolor='#2a2a52', edgecolor='#555588')
+
+    fig.suptitle(
+        f"Sample {sample_idx}  │  V={V}³  │  IoU = {iou:.4f}  │  "
+        f"TP={n_tp:,}  FP={n_fp:,}  FN={n_fn:,}",
+        color='white', fontsize=10, y=0.975
+    )
+    plt.tight_layout(rect=[0, 0.055, 1, 0.965])
+    plt.savefig(save_path, dpi=120, bbox_inches='tight',
+                facecolor=fig.get_facecolor())
+    plt.close()
+    print(f"    3D view  → {save_path}")
 
 
 # =============================================================================
@@ -386,6 +531,13 @@ def main():
                         thresh=args.thresh)
         print_confusion(pred_full > args.thresh, swept_gt > args.thresh)
 
+        # 3-D perspective view
+        render_3d_view(
+            (pred_full > args.thresh), (swept_gt > args.thresh),
+            save_path=os.path.join(args.out, f'{pfx}_3d.png'),
+            iou=iou, sample_idx=idx, thresh=args.thresh
+        )
+
     # ── Summary ───────────────────────────────────────────────────────────────
     ious = np.array(ious)
     print(f"\n  {'─'*44}")
@@ -398,6 +550,7 @@ def main():
     print(f"  OBJ  →  {args.out}/*_start.obj  *_end.obj  *_gt.obj  *_pred.obj")
     print(f"  OBJ  →  {args.out}/*_combined.obj  +  *_combined.mtl")
     print(f"           (TP=green  FP=red  FN=blue  TN=hidden)")
+    print(f"  3D   →  {args.out}/*_3d.png  (4-view perspective, dark bg)")
 
     # ── IoU histogram ─────────────────────────────────────────────────────────
     if len(ious) >= 4:

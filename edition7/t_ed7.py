@@ -653,11 +653,17 @@ class GeneralizationTester:
         diff = np.zeros((128, 128, 3))
         gt_binary = gt_data['swept_mask'].astype(np.float32)
 
+        # TN（真陰性）：淺橘色 (1, 0.88, 0.76) - 背景，接近白色的橘色
+        tn_mask = (1 - pred_binary) * (1 - gt_binary)
+        diff[..., 0] = tn_mask * 1.0   # 紅色通道
+        diff[..., 1] = tn_mask * 0.88  # 綠色通道
+        diff[..., 2] = tn_mask * 0.76  # 藍色通道
+
         # TP（真陽性）：白色 (1, 1, 1)
         tp_mask = pred_binary * gt_binary
-        diff[..., 0] = tp_mask  # 紅色通道
-        diff[..., 1] = tp_mask  # 綠色通道
-        diff[..., 2] = tp_mask  # 藍色通道
+        diff[..., 0] = np.maximum(diff[..., 0], tp_mask)  # 紅色通道
+        diff[..., 1] = np.maximum(diff[..., 1], tp_mask)  # 綠色通道
+        diff[..., 2] = np.maximum(diff[..., 2], tp_mask)  # 藍色通道
 
         # FP（假陽性）：紅色 (1, 0, 0) - 過度預測，鮮艷
         fp_mask = pred_binary * (1 - gt_binary)
@@ -669,7 +675,7 @@ class GeneralizationTester:
         diff[..., 2] = np.maximum(diff[..., 2], fn_mask)  # 藍色通道
 
         axes[1, 2].imshow(diff, origin='upper')
-        axes[1, 2].set_title('Difference Map\n(White=TP, Red=FP, Cyan=FN)',
+        axes[1, 2].set_title('Difference Map\n(White=TP, Red=FP, Cyan=FN, Orange=TN)',
                             fontsize=12, fontweight='bold')
         axes[1, 2].axis('off')
 

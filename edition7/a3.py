@@ -340,65 +340,54 @@ def run_motion_sensitivity_tests():
     
     # 匯總所有結果
     all_results = trans_results + rot_results + combined_results
-    all_levels = {**trans_levels, **rot_levels, **combined_levels}
-    
+
     # ==================== 匯總結果 ====================
     print("\n" + "=" * 120)
     print("完整測試結果匯總")
     print("=" * 120)
-    
-    # 轉換 numpy types 為 Python native types
-    def convert_to_native(obj):
-        if isinstance(obj, dict):
-            return {k: convert_to_native(v) for k, v in obj.items()}
-        elif isinstance(obj, list):
-            return [convert_to_native(item) for item in obj]
-        elif isinstance(obj, (np.floating, np.integer)):
-            return float(obj) if isinstance(obj, np.floating) else int(obj)
-        else:
-            return obj
-    
-    # 計算各等級的平均值
-    level_stats = {}
-    for level_name, results in all_levels.items():
-        metrics_list = [r['metrics'] for r in results]
-        
-        avg_iou = np.mean([m['iou'] for m in metrics_list])
-        avg_prec = np.mean([m['precision'] for m in metrics_list])
-        avg_recall = np.mean([m['recall'] for m in metrics_list])
-        avg_f1 = np.mean([m['f1'] for m in metrics_list])
-        
-        level_stats[level_name] = {
-            'iou': float(avg_iou),
-            'precision': float(avg_prec),
-            'recall': float(avg_recall),
-            'f1': float(avg_f1),
-            'count': len(results)
-        }
-    
+
+    def calc_stats(levels_dict):
+        stats = {}
+        for level_name, results in levels_dict.items():
+            metrics_list = [r['metrics'] for r in results]
+            stats[level_name] = {
+                'iou': float(np.mean([m['iou'] for m in metrics_list])),
+                'precision': float(np.mean([m['precision'] for m in metrics_list])),
+                'recall': float(np.mean([m['recall'] for m in metrics_list])),
+                'f1': float(np.mean([m['f1'] for m in metrics_list])),
+                'count': len(results)
+            }
+        return stats
+
+    trans_stats = calc_stats(trans_levels)
+    rot_stats = calc_stats(rot_levels)
+    combined_stats = calc_stats(combined_levels)
+    # 用於 sensitivity_analysis 和 JSON 輸出
+    level_stats = {**trans_stats, **rot_stats, **combined_stats}
+
     # 打印結果表格
     print("\n【純平移測試結果】")
     print(f"{'平移等級':<15} {'平移量(pixels)':<18} {'IoU':<10} {'Precision':<12} {'Recall':<10} {'F1 Score':<10}")
     print("-" * 85)
     for level_name in ["小幅", "中幅", "大幅"]:
-        if level_name in level_stats:
-            stats = level_stats[level_name]
+        if level_name in trans_stats:
+            stats = trans_stats[level_name]
             print(f"{level_name:<15} {'':<18} {stats['iou']:<10.4f} {stats['precision']:<12.4f} {stats['recall']:<10.4f} {stats['f1']:<10.4f}")
-    
+
     print("\n【純旋轉測試結果】")
     print(f"{'旋轉等級':<15} {'旋轉量 (rad)':<18} {'IoU':<10} {'Precision':<12} {'Recall':<10} {'F1 Score':<10}")
     print("-" * 85)
     for level_name in ["小幅", "中幅", "大幅"]:
-        if level_name in level_stats:
-            stats = level_stats[level_name]
+        if level_name in rot_stats:
+            stats = rot_stats[level_name]
             print(f"{level_name:<15} {'':<18} {stats['iou']:<10.4f} {stats['precision']:<12.4f} {stats['recall']:<10.4f} {stats['f1']:<10.4f}")
-    
+
     print("\n【複合運動測試結果】")
     print(f"{'運動等級':<20} {'平移量(pixels)':<18} {'旋轉量(rad)':<18} {'IoU':<10} {'Precision':<12} {'Recall':<10} {'F1 Score':<10}")
     print("-" * 108)
     for level_name in ["小幅複合", "中幅複合", "大幅複合"]:
-        if level_name in level_stats:
-            stats = level_stats[level_name]
+        if level_name in combined_stats:
+            stats = combined_stats[level_name]
             print(f"{level_name:<20} {'':<18} {'':<18} {stats['iou']:<10.4f} {stats['precision']:<12.4f} {stats['recall']:<10.4f} {stats['f1']:<10.4f}")
     
     # 全體平均
@@ -418,26 +407,26 @@ def run_motion_sensitivity_tests():
     
     # 純平移敏感度
     print("\n【純平移敏感度】")
-    trans_small = level_stats.get("小幅", {}).get('iou', 0)
-    trans_large = level_stats.get("大幅", {}).get('iou', 0)
+    trans_small = trans_stats.get("小幅", {}).get('iou', 0)
+    trans_large = trans_stats.get("大幅", {}).get('iou', 0)
     trans_sensitivity = abs(trans_large - trans_small)
     print(f"  小幅 IoU: {trans_small:.4f}")
     print(f"  大幅 IoU: {trans_large:.4f}")
     print(f"  敏感度 (差距): {trans_sensitivity:.4f}")
-    
+
     # 純旋轉敏感度
     print("\n【純旋轉敏感度】")
-    rot_small = level_stats.get("小幅", {}).get('iou', 0)
-    rot_large = level_stats.get("大幅", {}).get('iou', 0)
+    rot_small = rot_stats.get("小幅", {}).get('iou', 0)
+    rot_large = rot_stats.get("大幅", {}).get('iou', 0)
     rot_sensitivity = abs(rot_large - rot_small)
     print(f"  小幅 IoU: {rot_small:.4f}")
     print(f"  大幅 IoU: {rot_large:.4f}")
     print(f"  敏感度 (差距): {rot_sensitivity:.4f}")
-    
+
     # 複合運動敏感度
     print("\n【複合運動敏感度】")
-    comb_small = level_stats.get("小幅複合", {}).get('iou', 0)
-    comb_large = level_stats.get("大幅複合", {}).get('iou', 0)
+    comb_small = combined_stats.get("小幅複合", {}).get('iou', 0)
+    comb_large = combined_stats.get("大幅複合", {}).get('iou', 0)
     comb_sensitivity = abs(comb_large - comb_small)
     print(f"  小幅複合 IoU: {comb_small:.4f}")
     print(f"  大幅複合 IoU: {comb_large:.4f}")
